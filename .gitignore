@@ -1,0 +1,38 @@
+# macOS
+.DS_Store
+._*
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Composer (if added later)
+vendor/
+composer.lock
+
+# Node (if added later for build tooling)
+node_modules/
+npm-debug.log*
+yarn-error.log
+package-lock.json
+
+# Build artifacts
+build/
+dist/
+*.zip
+
+# Logs / runtime
+*.log
+debug.log
+
+# WP-specific local dev
+wp-config-local.php
+.wp-env.override.json
+
+# OS / archive cruft
+Thumbs.db
+.Spotlight-V100
+.Trashes

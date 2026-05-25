@@ -1,0 +1,31 @@
+# Files excluded from `git archive` / release zips.
+# Keep these in the repo but out of the distributed plugin zip.
+
+/.github            export-ignore
+/docs               export-ignore
+/.wordpress-org     export-ignore
+/tests              export-ignore
+/examples           export-ignore
+
+/.gitignore         export-ignore
+/.gitattributes     export-ignore
+/CONTRIBUTING.md    export-ignore
+/CLAUDE.md          export-ignore
+/CHANGELOG.md       export-ignore
+/SECURITY.md        export-ignore
+/README.md          export-ignore
+
+# Note: readme.txt and LICENSE stay in the zip (WP.org expects them).
+
+# Normalize line endings for PHP/MD source.
+*.php   text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.json  text eol=lf
+*.yml   text eol=lf
+
+# Treat zips as binary so diffs don't try to inspect them.
+*.zip   binary
+*.png   binary
+*.jpg   binary
+*.gif   binary
