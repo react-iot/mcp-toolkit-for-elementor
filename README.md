@@ -2,9 +2,9 @@
 
 > Give AI agents (Claude, Cursor, Claude Code) safe, structured access to your Elementor-powered WordPress site — no SSH required.
 
-MCP Toolkit for Elementor is a WordPress plugin that registers **31 abilities** under the `riot/` namespace via the WordPress Abilities API (built into WP 6.9+). An MCP server wrapper such as [WordPress/mcp-adapter](https://github.com/WordPress/mcp-adapter) exposes those abilities as MCP tools to any MCP-aware AI client.
+MCP Toolkit for Elementor is a WordPress plugin that registers **38 abilities** under the `riot/` namespace via the WordPress Abilities API (built into WP 6.9+). An MCP server wrapper such as [WordPress/mcp-adapter](https://github.com/WordPress/mcp-adapter) exposes those abilities as MCP tools to any MCP-aware AI client.
 
-Agents can then read pages, validate and push Elementor data, snapshot posts before risky writes, restore from snapshots, diagnose the site without SSH, and more — all through structured tool calls with built-in safety guards.
+Agents can then read pages, validate and push Elementor data, insert widgets by anchor, snapshot posts before risky writes, restore from snapshots, upload media, install and update plugins, render-probe a page after a write, and diagnose the site without SSH — all through structured tool calls with built-in safety guards.
 
 ---
 
@@ -33,7 +33,7 @@ Agents can then read pages, validate and push Elementor data, snapshot posts bef
 
 ### From the zip (manual)
 
-1. Download `mcp-toolkit-for-elementor-v1.9.1.zip` from the [Releases](../../releases) page.
+1. Download `mcp-toolkit-for-elementor-v1.9.13.zip` from the [Releases](../../releases) page.
 2. In WP Admin → Plugins → Add New → Upload Plugin, upload the zip.
 3. Activate **MCP Toolkit for Elementor**.
 4. Install and activate your chosen MCP wrapper plugin.
@@ -110,7 +110,7 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough including 
 |---|---|
 | `riot/clear-elementor-cache` | Clears Elementor CSS cache per-post or site-wide |
 
-### SSH-replacement diagnostics (7)
+### SSH-replacement diagnostics (8)
 
 | Ability | What it does |
 |---|---|
@@ -121,22 +121,34 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough including 
 | `riot/cron-state` | Lists and optionally runs WP-Cron events |
 | `riot/file-read` | Reads files under wp-content (plugins/themes/mu-plugins/uploads) |
 | `riot/list-mu-plugins` | Lists must-use plugins and drop-ins |
+| `riot/render-probe` | Fetches a page over HTTP loopback and reports render status, critical-error detection, and any fatal excerpt — close the loop after a write |
 
-### Safety + composite (4)
+### Safety + composite (5)
 
 | Ability | What it does |
 |---|---|
 | `riot/snapshot-post` | Captures a post + meta into a recoverable snapshot |
 | `riot/restore-post-snapshot` | Restores a post from a snapshot |
 | `riot/elementor-push` | Single-call: write + validate + cache clear + edit-mode + read-back |
+| `riot/elementor-insert-widget` | Inserts or replaces a widget by anchor id (5 positions), validated before write |
 | `riot/validate-elementor-data` | Pre-write linter for _elementor_data trees |
 
-### Discovery + creation (4)
+### Plugin management (4)
+
+| Ability | What it does |
+|---|---|
+| `riot/list-installed-plugins` | Lists installed (non-MU) plugins with version, active state, and update-available flag |
+| `riot/install-plugin` | Installs a plugin from a zip URL or base64 blob; `overwrite=true` re-installs |
+| `riot/update-plugin` | Updates an installed plugin from wp.org, a zip URL, or a base64 blob |
+| `riot/delete-plugin` | Uninstalls a plugin (auto-deactivates first; requires `confirm=true`) |
+
+### Discovery + creation (5)
 
 | Ability | What it does |
 |---|---|
 | `riot/elementor-widget-catalog` | Dumps the Elementor widget registry with titles, categories, icons |
 | `riot/duplicate-post` | Clones any post type including all meta |
+| `riot/upload-media` | Uploads media from a URL or base64 blob; optionally sets alt/caption and featured image |
 | `riot/update-option` | Updates whitelisted site options (name, tagline, homepage settings) |
 | `riot/create-page` | Creates a new WordPress page |
 
@@ -145,7 +157,7 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough including 
 ## Documentation
 
 - [docs/quickstart.md](docs/quickstart.md) — Connect Claude Desktop in 5 minutes
-- [docs/abilities.md](docs/abilities.md) — All 31 abilities with schemas and examples
+- [docs/abilities.md](docs/abilities.md) — All 38 abilities with schemas and examples
 - [docs/architecture.md](docs/architecture.md) — How the plugin works internally
 - [docs/security.md](docs/security.md) — Safety model and permission boundaries
 - [docs/examples/](docs/examples/) — Real workflow recipes
@@ -154,7 +166,7 @@ See [docs/quickstart.md](docs/quickstart.md) for the full walkthrough including 
 
 ## Security
 
-Write abilities require the `edit_pages` + `edit_others_pages` WordPress capabilities. Diagnostic abilities require `manage_options`. The Application Password you create scopes all access to the capabilities of that user account. See [docs/security.md](docs/security.md) for the full safety model.
+Write abilities require the `edit_pages` + `edit_others_pages` WordPress capabilities. Diagnostic abilities require `manage_options`. Media upload requires `upload_files`. Plugin-management abilities require the matching core capabilities — `install_plugins` (list/install), `update_plugins` (update), and `delete_plugins` (delete) — and installing, updating, or deleting this plugin over itself is refused unless explicitly opted in. The Application Password you create scopes all access to the capabilities of that user account. See [docs/security.md](docs/security.md) for the full safety model.
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 

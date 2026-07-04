@@ -19,7 +19,7 @@ Get an AI agent reading and editing your Elementor pages in under ten minutes.
 
 **Option A — Upload zip**
 
-1. Download `mcp-toolkit-for-elementor-v1.9.1.zip` from the [GitHub releases page](https://github.com/reactiot/mcp-toolkit-for-elementor/releases).
+1. Download `mcp-toolkit-for-elementor-v1.9.13.zip` from the [GitHub releases page](https://github.com/reactiot/mcp-toolkit-for-elementor/releases).
 2. In your WordPress admin go to **Plugins → Add New → Upload Plugin**.
 3. Upload the zip and click **Activate Plugin**.
 
@@ -27,7 +27,7 @@ Get an AI agent reading and editing your Elementor pages in under ten minutes.
 
 Unzip and upload the `mcp-toolkit-for-elementor/` folder to `wp-content/plugins/`, then activate from the Plugins screen.
 
-After activation the plugin registers 31 abilities under the `riot/` namespace. No settings page — everything is configured through your MCP client.
+After activation the plugin registers 38 abilities under the `riot/` namespace. No settings page — everything is configured through your MCP client.
 
 ---
 

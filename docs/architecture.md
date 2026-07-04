@@ -37,7 +37,7 @@ The Abilities API was introduced in WordPress 6.9. It provides:
 - `wp_abilities_api_init` — the action hook on which abilities must be registered.
 - `wp_abilities_api_categories_init` — the hook for registering ability categories (used for grouping in MCP clients).
 
-All 31 abilities in this plugin are registered under the `riot/` namespace (e.g. `riot/get-page`, `riot/elementor-push`). The MCP wrapper exposes them to agents as MCP tools with the same names.
+All 38 abilities in this plugin are registered under the `riot/` namespace (e.g. `riot/get-page`, `riot/elementor-push`). The MCP wrapper exposes them to agents as MCP tools with the same names.
 
 Each ability declares:
 
@@ -60,7 +60,7 @@ The `meta => mcp => public` flag tells compatible MCP wrappers to expose this ab
 
 ## Permission Model
 
-Three capability tiers govern the 31 abilities:
+Three capability tiers govern the 38 abilities:
 
 | Tier | WordPress capability required | Abilities |
 |---|---|---|

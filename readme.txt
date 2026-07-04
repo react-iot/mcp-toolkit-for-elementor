@@ -5,7 +5,7 @@ Requires at least: 6.9
 Tested up to: 6.9
 Requires PHP: 7.4
 Requires Plugins: elementor
-Stable tag: 1.9.1
+Stable tag: 1.9.13
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -13,7 +13,7 @@ Give AI agents (Claude, Cursor, Claude Code) safe, structured access to your Ele
 
 == Description ==
 
-MCP Toolkit for Elementor exposes 31 abilities for AI agents to safely read, validate, edit, and recover Elementor pages on WordPress via the Model Context Protocol.
+MCP Toolkit for Elementor exposes 38 abilities for AI agents to safely read, validate, edit, and recover Elementor pages on WordPress via the Model Context Protocol.
 
 Connect Claude Desktop, Cursor, or Claude Code to your WordPress site and let AI agents work directly with your Elementor content — reading pages, pushing validated layouts, snapshotting before risky writes, and diagnosing issues without SSH access.
 
@@ -25,7 +25,13 @@ Connect Claude Desktop, Cursor, or Claude Code to your WordPress site and let AI
 List pages, posts, and media. Fetch full page content including Elementor data. Search across all content. Resolve URLs to post IDs. Read navigation menus.
 
 **Edit Elementor pages safely**
-Push validated Elementor data in one call. The composite `riot/elementor-push` ability writes `_elementor_data`, clears the CSS cache, sets edit mode, and reads back the stored result to confirm the round-trip — all atomically.
+Push validated Elementor data in one call. The composite `riot/elementor-push` ability writes `_elementor_data`, clears the CSS cache, sets edit mode, and reads back the stored result to confirm the round-trip — all atomically. Or make a surgical change with `riot/elementor-insert-widget`, which inserts or replaces a single widget by anchor id (five positions) and validates the tree before writing.
+
+**Verify the result**
+After any write, `riot/render-probe` fetches the page over HTTP loopback and reports whether it rendered, whether WordPress served a critical-error page, and a fatal excerpt if one is present — closing the loop in one call instead of switching to a browser.
+
+**Upload media and manage plugins**
+Upload images from a URL or base64 with `riot/upload-media`, optionally setting alt text, caption, and featured image. List, install, update, and delete plugins with `riot/list-installed-plugins`, `riot/install-plugin`, `riot/update-plugin`, and `riot/delete-plugin` — install sources include wp.org, a zip URL, or a base64 blob for deploying local builds.
 
 **Snapshot and restore**
 Capture a full post snapshot before any risky write. Restore it in one call if something goes wrong. Snapshots auto-prune after a configurable TTL.
@@ -41,12 +47,16 @@ Dump the Elementor widget catalog so agents can build well-formed widget JSON wi
 
 = Safety model =
 
-All 31 abilities are gated on standard WordPress capabilities:
+All 38 abilities are gated on standard WordPress capabilities:
 
 * Read abilities require `edit_posts`
 * Write abilities require `edit_pages` + `edit_others_pages`
 * Diagnostic abilities require `manage_options`
 * Create/duplicate abilities require `publish_pages`
+* Media upload requires `upload_files`
+* Plugin management requires `install_plugins` (list/install), `update_plugins` (update), or `delete_plugins` (delete)
+
+Plugin management is guarded: `riot/delete-plugin` needs `confirm=true` and auto-deactivates first, and installing, updating, or deleting this plugin over itself is refused unless you explicitly pass `allow_self_update=true`.
 
 The file-read ability is sandboxed to `wp-content/plugins`, `themes`, `mu-plugins`, and `uploads` — `wp-config.php` and core files are always blocked.
 
@@ -61,7 +71,7 @@ This plugin registers abilities via the WordPress Abilities API. It does not run
 
 Neither wrapper is on the WordPress.org plugin directory. Install them manually via zip upload.
 
-= All 31 abilities =
+= All 38 abilities =
 
 **Reads:** riot/site-info, riot/list-pages, riot/get-page, riot/list-posts, riot/get-menu, riot/list-media, riot/list-posts-by-type, riot/search-all-posts, riot/resolve-slug
 
@@ -71,11 +81,13 @@ Neither wrapper is on the WordPress.org plugin directory. Install them manually 
 
 **Cache:** riot/clear-elementor-cache
 
-**Diagnostics:** riot/read-debug-log, riot/clear-cache, riot/get-wp-config-state, riot/filesystem-probe, riot/cron-state, riot/file-read, riot/list-mu-plugins
+**Diagnostics:** riot/read-debug-log, riot/clear-cache, riot/get-wp-config-state, riot/filesystem-probe, riot/cron-state, riot/file-read, riot/list-mu-plugins, riot/render-probe
 
-**Safety + composite:** riot/snapshot-post, riot/restore-post-snapshot, riot/elementor-push, riot/validate-elementor-data
+**Safety + composite:** riot/snapshot-post, riot/restore-post-snapshot, riot/elementor-push, riot/elementor-insert-widget, riot/validate-elementor-data
 
-**Discovery + creation:** riot/elementor-widget-catalog, riot/duplicate-post, riot/update-option, riot/create-page
+**Plugin management:** riot/list-installed-plugins, riot/install-plugin, riot/update-plugin, riot/delete-plugin
+
+**Discovery + creation:** riot/elementor-widget-catalog, riot/duplicate-post, riot/upload-media, riot/update-option, riot/create-page
 
 == Installation ==
 
@@ -100,7 +112,7 @@ Any client that supports the Model Context Protocol. Tested with Claude Desktop,
 
 = Do I need Elementor Pro? =
 
-No. All 31 abilities work with the free version of Elementor. If you have Elementor Pro, the widget catalog (riot/elementor-widget-catalog) will include Pro widgets.
+No. All 38 abilities work with the free version of Elementor. If you have Elementor Pro, the widget catalog (riot/elementor-widget-catalog) will include Pro widgets.
 
 = Is this plugin safe to use on a production site? =
 
@@ -134,6 +146,42 @@ Read abilities require edit_posts (Editor+). Write abilities require edit_pages 
 4. riot/snapshot-post capturing a pre-edit backup with TTL and size details.
 
 == Changelog ==
+
+= 1.9.13 =
+* Added riot/elementor-insert-widget: structural insert or replace of a widget/container by anchor id (before, after, prepend/append to children, replace). Auto-generates element ids and validates the tree before writing.
+
+= 1.9.12 =
+* All post-targeting abilities now accept either post_id or id.
+* riot/read-debug-log surfaces a log_diagnostic (error_log path and alternative logs) when the WP debug log is missing or empty.
+
+= 1.9.11 =
+* Added allow_self_update opt-in flag to riot/install-plugin and riot/update-plugin; self-install/update over this plugin is refused by default.
+
+= 1.9.10 =
+* Added riot/delete-plugin: uninstall a plugin (auto-deactivates first, requires confirm=true, refuses to delete this plugin).
+
+= 1.9.9 =
+* Plugin install/unpack tries the PHP ZipArchive extension first, then falls back to the WP filesystem unzip.
+
+= 1.9.8 =
+* Added base64 install source (source="base64" + data) to riot/install-plugin and riot/update-plugin for deploying local builds without external hosting.
+
+= 1.9.7 =
+* Added riot/upload-media: upload media from a URL or base64 blob with optional alt/caption/title and featured-image assignment.
+
+= 1.9.6 =
+* Added plugin management: riot/list-installed-plugins, riot/install-plugin, riot/update-plugin.
+
+= 1.9.5 =
+* Added a bytes-exact raw write path to riot/update-post-meta (bypasses wp_slash).
+* riot/validate-elementor-data can now validate the _elementor_data stored on a post via post_id.
+
+= 1.9.4 =
+* Added riot/render-probe: HTTP-loopback render check reporting render status, critical-error detection, and fatal excerpt after a write.
+* Cache clearing routed through a shared helper (per-post HTML element cache, per-post CSS file, global element-cache buster).
+
+= 1.9.2 =
+* Hardened write path: _elementor_data JSON is validated before any write.
 
 = 1.9.1 =
 * Renamed all ability names and internal helpers from `blynd/` to `riot/` namespace.
@@ -175,6 +223,9 @@ Read abilities require edit_posts (Editor+). Write abilities require edit_pages 
 * Initial release with 9 read abilities and 2 write abilities.
 
 == Upgrade Notice ==
+
+= 1.9.13 =
+Adds 7 new abilities since 1.9.1 (38 total): render-probe, media upload, plugin management (list/install/update/delete), and elementor-insert-widget. No breaking changes to existing ability names.
 
 = 1.9.1 =
 Renames all abilities from blynd/ to riot/ namespace. Update any saved MCP configurations, scripts, or agent prompts that reference blynd/* ability names. The plugin migration hook clears the old blynd_snapshot_prune cron schedule automatically on activation.

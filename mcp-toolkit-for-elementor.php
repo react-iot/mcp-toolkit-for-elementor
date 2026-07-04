@@ -3,7 +3,7 @@
  * Plugin Name:       MCP Toolkit for Elementor
  * Plugin URI:        https://www.reactiot.com.au/mcp-toolkit-for-elementor
  * Description:       Exposes 31 abilities for AI agents (Claude, Cursor, Claude Code, etc.) to safely read, validate, edit, and recover Elementor pages on WordPress via the Model Context Protocol. Includes a composite Elementor push (write + cache clear + edit-mode + read-back in one call), pre-write validation that catches common authoring bugs, post snapshots with TTL-based pruning, optimistic concurrency, idempotency keys, an SSH-replacement diagnostic layer (debug log, cache control, wp-config introspection, filesystem probe, cron state, file read, mu-plugins), and an Elementor widget-catalog dump so agents can build well-formed widget JSON without trial and error. Requires WordPress 6.9+ (which ships the Abilities API in core) and an MCP server wrapper such as WordPress/mcp-adapter (recommended, https://github.com/WordPress/mcp-adapter) or Automattic/wordpress-mcp (deprecated, https://github.com/Automattic/wordpress-mcp).
- * Version:           1.9.1
+ * Version:           1.9.13
  * Requires at least: 6.9
  * Requires PHP:      7.4
  * Requires Plugins:  elementor
@@ -211,19 +211,130 @@ function riot_meta_encode( $value ) {
 }
 
 /**
+ * v1.9.13 §8: walk an _elementor_data tree and return the path of array
+ * indices from root to the element with the given id, or null if missing.
+ *
+ * The returned path is read like: $tree[ $path[0] ]['elements'][ $path[1] ]
+ * ['elements'][ $path[2] ] ... — every step except the last addresses a
+ * container's `elements` array. The caller uses this path to locate the
+ * anchor's containing array and apply the splice.
+ *
+ * @param array  $tree
+ * @param string $target_id
+ * @return int[]|null
+ */
+function riot_find_element_path( array $tree, $target_id ) {
+	foreach ( $tree as $i => $el ) {
+		if ( ! is_array( $el ) ) continue;
+		if ( isset( $el['id'] ) && (string) $el['id'] === (string) $target_id ) {
+			return array( $i );
+		}
+		if ( isset( $el['elements'] ) && is_array( $el['elements'] ) ) {
+			$sub = riot_find_element_path( $el['elements'], $target_id );
+			if ( null !== $sub ) {
+				array_unshift( $sub, $i );
+				return $sub;
+			}
+		}
+	}
+	return null;
+}
+
+/**
+ * v1.9.13 §8: ensure every element in a subtree has an `id` field. Elementor
+ * IDs are 7-character lowercase hex strings. Pre-existing ids are preserved.
+ *
+ * Also normalises `elements` to an array (some callers send null/missing).
+ *
+ * @param array $element
+ * @return array
+ */
+function riot_ensure_element_ids( array $element ) {
+	if ( empty( $element['id'] ) || ! is_string( $element['id'] ) ) {
+		$element['id'] = substr( md5( uniqid( '', true ) . (string) wp_rand() ), 0, 7 );
+	}
+	if ( isset( $element['elements'] ) ) {
+		if ( ! is_array( $element['elements'] ) ) {
+			$element['elements'] = array();
+		} else {
+			foreach ( $element['elements'] as $i => $child ) {
+				if ( is_array( $child ) ) {
+					$element['elements'][ $i ] = riot_ensure_element_ids( $child );
+				}
+			}
+		}
+	}
+	return $element;
+}
+
+/**
+ * v1.9.12 §7: resolve a post identifier from either `post_id` or `id` in
+ * the ability input. Canonical name is post_id; id is accepted as an
+ * alias so the historical naming inconsistency between abilities does not
+ * waste round trips. Returns 0 when neither is present (caller checks).
+ *
+ * @param array $input
+ * @return int
+ */
+function riot_resolve_post_id( $input ) {
+	if ( isset( $input['post_id'] ) && '' !== $input['post_id'] && null !== $input['post_id'] ) {
+		return (int) $input['post_id'];
+	}
+	if ( isset( $input['id'] ) && '' !== $input['id'] && null !== $input['id'] ) {
+		return (int) $input['id'];
+	}
+	return 0;
+}
+
+/**
  * Fire Elementor's cache-clear side effects when meta that affects rendering
  * has been touched. Safe to call when Elementor is not active.
  *
  * @param int $post_id
  */
 function riot_clear_elementor_for_post( $post_id ) {
+	$post_id = (int) $post_id;
+
+	// 1. Per-post compiled CSS meta row.
 	delete_post_meta( $post_id, '_elementor_css' );
+
+	// 2. v1.9.4 §6: per-post HTML element cache. Without clearing this,
+	// the rendered HTML for the page is cached at the element level — a
+	// successful data write does not surface to visitors until this row is
+	// removed. The handoff calls this out as the #1 cause of "stale data
+	// still showing" reports after a write succeeds.
+	delete_post_meta( $post_id, '_elementor_element_cache' );
+
+	// 3. v1.9.4 §6: per-post CSS file on disk. Elementor's
+	// files_manager->clear_cache() (below) sweeps the whole css/ folder,
+	// but targeting the single post file is faster and works even when
+	// the Elementor plugin object is unavailable (e.g. during an early-boot
+	// CLI write or when Elementor is deactivated mid-edit).
+	if ( $post_id > 0 ) {
+		$upload_dir = wp_get_upload_dir();
+		if ( empty( $upload_dir['error'] ) && ! empty( $upload_dir['basedir'] ) ) {
+			$css_path = trailingslashit( $upload_dir['basedir'] ) . 'elementor/css/post-' . $post_id . '.css';
+			if ( is_file( $css_path ) ) {
+				@unlink( $css_path );
+			}
+		}
+	}
+
+	// 4. v1.9.4 §6: global element-cache buster option. Forces all element
+	// caches site-wide to regenerate on next render. Single-option DELETE,
+	// cheap to clear, and closes the last of the four cache layers.
+	delete_option( 'elementor_element_cache_unique_id' );
+
+	// 5. Elementor's own files manager (handles global kit CSS and any
+	// site-wide CSS not covered by step 3).
 	if ( class_exists( '\\Elementor\\Plugin' ) ) {
 		$elementor = \Elementor\Plugin::$instance;
 		if ( isset( $elementor->files_manager ) ) {
 			$elementor->files_manager->clear_cache();
 		}
 	}
+
+	// 6. WP's own post object cache.
 	clean_post_cache( $post_id );
 }
 
@@ -818,13 +929,15 @@ add_action(
 
 		wp_register_ability( 'riot/get-page', array(
 			'label' => 'Get page',
-			'description' => 'Returns the full content of a page — raw editor content, rendered HTML, featured image, template, and excerpt. Pass meta_keys to also include post meta values (JSON values are parsed). Use include/exclude to project the response (exclude=["content_rendered"] alone cuts ~10× the payload on Elementor pages). The elementor_version_hash field is the canonical hash to pass as expected_version on Elementor writes — it transfers cleanly across abilities, unlike the context-coupled version_hash.',
+			'description' => 'Returns the full content of a page — raw editor content, rendered HTML, featured image, template, and excerpt. Pass meta_keys to also include post meta values (JSON values are parsed). Use include/exclude to project the response (exclude=["content_rendered"] alone cuts ~10× the payload on Elementor pages). The elementor_version_hash field is the canonical hash to pass as expected_version on Elementor writes — it transfers cleanly across abilities, unlike the context-coupled version_hash. v1.9.12 §7: accepts either id or post_id.',
 			'category' => 'riot-data',
 			'input_schema' => array(
 				'type' => 'object',
-				'required' => array( 'id' ),
+				// v1.9.12 §7: neither id nor post_id is strictly required at
+				// the schema level. execute_callback enforces "at least one".
 				'properties' => array(
-					'id' => array( 'type' => 'integer' ),
+					'id'      => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
+					'post_id' => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
 					'meta_keys' => array(
 						'type' => 'array',
 						'items' => array( 'type' => 'string' ),
@@ -846,7 +959,10 @@ add_action(
 			'permission_callback' => $can_read,
 			'meta' => $mcp_public,
 			'execute_callback' => function ( $input ) {
-				$id = (int) $input['id'];
+				$id = riot_resolve_post_id( $input );
+				if ( $id <= 0 ) {
+					return riot_error( 'missing_post_id', 'id (or post_id) is required.', 'Pass id (canonical) or post_id (alias).' );
+				}
 				$post = get_post( $id );
 				if ( ! $post ) {
 					return new WP_Error( 'not_found', 'Page not found.', array( 'status' => 404 ) );
@@ -986,6 +1102,179 @@ add_action(
 						'mime_type' => $a->post_mime_type,
 					);
 				}, $atts ?: array() );
+			},
+		) );
+
+		/* ------------------ v1.9.7: MEDIA UPLOAD ------------------ */
+
+		// v1.9.7: upload an image (or other allowed media) into the WP media
+		// library from either a URL or a base64-encoded blob. Routes through
+		// media_handle_sideload() so WP's standard pipeline runs — mime
+		// validation, thumbnail generation, attachment post creation, the
+		// works. Permission gate matches the WP admin Media → Add New screen
+		// (upload_files), so this surface adds no new authorization risk.
+		wp_register_ability( 'riot/upload-media', array(
+			'label'       => 'Upload media',
+			'description' => 'Upload an image (or other allowed media file) into the WP media library. Source can be a URL (fetched via download_url) or a base64-encoded blob. Optionally sets alt_text, caption, title, description, attaches the resulting attachment to a post, and/or sets it as the post\'s featured image. Image MIME types are allowed by default; pass allow_non_image=true to accept other registered upload types (PDF, video, etc.). Returns the attachment id, public URL, mime, filesize, and the standard thumbnail sizes WP generated.',
+			'category'    => 'riot-data',
+			'input_schema' => array(
+				'type'     => 'object',
+				'required' => array( 'source' ),
+				'properties' => array(
+					'source'          => array( 'type' => 'string', 'description' => '"url" or "base64".' ),
+					'url'             => array( 'type' => 'string', 'description' => 'Absolute http(s) URL. Required when source=url.' ),
+					'data'            => array( 'type' => 'string', 'description' => 'Base64-encoded file bytes. Required when source=base64.' ),
+					'filename'        => array( 'type' => 'string', 'description' => 'Override the filename used in /uploads. If absent, derived from URL or content-type. Recommended for base64 source so the MIME sniffer has a hint.' ),
+					'mime_type'       => array( 'type' => 'string', 'description' => 'Override the detected MIME type. WP still re-validates against its allow-list.' ),
+					'alt_text'        => array( 'type' => 'string', 'description' => 'Stored as _wp_attachment_image_alt postmeta. Important for accessibility and SEO.' ),
+					'caption'         => array( 'type' => 'string', 'description' => 'Attachment post_excerpt.' ),
+					'title'           => array( 'type' => 'string', 'description' => 'Attachment post_title (visible in Media library).' ),
+					'description'     => array( 'type' => 'string', 'description' => 'Attachment post_content.' ),
+					'attach_to_post'  => array( 'type' => 'integer', 'description' => 'Set the attachment\'s parent post.' ),
+					'set_as_featured' => array( 'type' => 'boolean', 'default' => false, 'description' => 'When true (and attach_to_post given), sets _thumbnail_id on that post.' ),
+					'allow_non_image' => array( 'type' => 'boolean', 'default' => false, 'description' => 'Permit non-image MIME types from WP\'s allowed-upload list (PDF, video, audio, etc.). Default: image/* only.' ),
+					'max_bytes'       => array( 'type' => 'integer', 'default' => 33554432, 'description' => 'Per-call size cap. Default 32MB; hard cap 128MB.' ),
+				),
+			),
+			'output_schema' => array( 'type' => 'object' ),
+			'permission_callback' => function () { return current_user_can( 'upload_files' ); },
+			'meta' => $mcp_public,
+			'execute_callback' => function ( $input ) {
+				if ( ! function_exists( 'download_url' ) || ! function_exists( 'wp_handle_sideload' ) || ! function_exists( 'media_handle_sideload' ) ) {
+					require_once ABSPATH . 'wp-admin/includes/file.php';
+					require_once ABSPATH . 'wp-admin/includes/media.php';
+					require_once ABSPATH . 'wp-admin/includes/image.php';
+				}
+
+				$source    = isset( $input['source'] ) ? (string) $input['source'] : '';
+				$max_bytes = isset( $input['max_bytes'] ) ? max( 1, min( 134217728, (int) $input['max_bytes'] ) ) : 33554432;
+				$allow_non_image = ! empty( $input['allow_non_image'] );
+
+				// ---- Fetch / decode the source bytes to a temp file ----
+				$tmp_file = null;
+				$filename = isset( $input['filename'] ) ? (string) $input['filename'] : '';
+				$claimed_mime = isset( $input['mime_type'] ) ? (string) $input['mime_type'] : '';
+
+				if ( 'url' === $source ) {
+					if ( empty( $input['url'] ) ) {
+						return riot_error( 'missing_url', 'source=url requires url.', '' );
+					}
+					$url = (string) $input['url'];
+					if ( ! preg_match( '#^https?://#i', $url ) ) {
+						return riot_error( 'invalid_url', 'url must be an absolute http(s) URL.', '' );
+					}
+					$tmp_file = download_url( $url, 60 );
+					if ( is_wp_error( $tmp_file ) ) return $tmp_file;
+					if ( filesize( $tmp_file ) > $max_bytes ) {
+						@unlink( $tmp_file );
+						return riot_error( 'too_large', sprintf( 'Downloaded file is %d bytes; limit is %d.', filesize( $tmp_file ), $max_bytes ), 'Raise max_bytes (capped at 128MB) or pick a smaller file.' );
+					}
+					if ( '' === $filename ) {
+						$path_part = wp_parse_url( $url, PHP_URL_PATH );
+						$filename = is_string( $path_part ) ? basename( $path_part ) : '';
+					}
+				} elseif ( 'base64' === $source ) {
+					if ( empty( $input['data'] ) || ! is_string( $input['data'] ) ) {
+						return riot_error( 'missing_data', 'source=base64 requires data (base64-encoded string).', '' );
+					}
+					// strip a leading data: URI prefix if present
+					$b64 = preg_replace( '#^data:[^;]+;base64,#i', '', (string) $input['data'] );
+					$decoded = base64_decode( (string) $b64, true );
+					if ( false === $decoded ) {
+						return riot_error( 'invalid_base64', 'data is not valid base64.', '' );
+					}
+					if ( strlen( $decoded ) > $max_bytes ) {
+						return riot_error( 'too_large', sprintf( 'Decoded payload is %d bytes; limit is %d.', strlen( $decoded ), $max_bytes ), 'Raise max_bytes (capped at 128MB) or pick a smaller file.' );
+					}
+					$tmp_file = wp_tempnam( $filename !== '' ? $filename : 'upload' );
+					if ( ! $tmp_file ) {
+						return riot_error( 'tmpfile_failed', 'wp_tempnam returned empty.', '' );
+					}
+					if ( false === file_put_contents( $tmp_file, $decoded ) ) {
+						@unlink( $tmp_file );
+						return riot_error( 'tmpfile_write_failed', 'Could not write decoded bytes to temp file.', '' );
+					}
+				} else {
+					return riot_error( 'invalid_source', 'source must be "url" or "base64".', '' );
+				}
+
+				if ( '' === $filename ) {
+					// Last resort: derive from sniffed mime.
+					$sniff = wp_check_filetype_and_ext( $tmp_file, basename( $tmp_file ) );
+					$ext   = isset( $sniff['ext'] ) ? $sniff['ext'] : 'bin';
+					$filename = 'upload-' . wp_generate_uuid4() . '.' . $ext;
+				}
+
+				// ---- MIME sniff + image-only gate ----
+				$check = wp_check_filetype_and_ext( $tmp_file, $filename );
+				$mime  = ! empty( $check['type'] ) ? $check['type'] : ( $claimed_mime ?: '' );
+				if ( '' === $mime ) {
+					@unlink( $tmp_file );
+					return riot_error( 'mime_unknown', 'Could not determine the file MIME type.', 'Pass an explicit mime_type, or rename the file with a recognized extension.' );
+				}
+				if ( ! $allow_non_image && 0 !== strpos( $mime , 'image/' ) ) {
+					@unlink( $tmp_file );
+					return riot_error( 'non_image_blocked', 'Detected MIME "' . $mime . '" is not an image. Pass allow_non_image=true to upload PDFs, video, etc.', '' );
+				}
+
+				// ---- Hand off to WP's media pipeline ----
+				$file_array = array(
+					'name'     => isset( $check['proper_filename'] ) && $check['proper_filename'] ? $check['proper_filename'] : $filename,
+					'type'     => $mime,
+					'tmp_name' => $tmp_file,
+					'error'    => 0,
+					'size'     => filesize( $tmp_file ),
+				);
+				$post_id_for_attachment = isset( $input['attach_to_post'] ) ? (int) $input['attach_to_post'] : 0;
+				$post_data = array_filter( array(
+					'post_title'   => isset( $input['title'] )       ? (string) $input['title']       : '',
+					'post_excerpt' => isset( $input['caption'] )     ? (string) $input['caption']     : '',
+					'post_content' => isset( $input['description'] ) ? (string) $input['description'] : '',
+				), function ( $v ) { return $v !== ''; } );
+				$desc = isset( $input['description'] ) ? (string) $input['description'] : '';
+
+				$attachment_id = media_handle_sideload( $file_array, $post_id_for_attachment, $desc, $post_data );
+				// media_handle_sideload moves the file even on error in some paths; clean up if still present.
+				if ( file_exists( $tmp_file ) ) @unlink( $tmp_file );
+				if ( is_wp_error( $attachment_id ) ) return $attachment_id;
+
+				if ( ! empty( $input['alt_text'] ) ) {
+					update_post_meta( $attachment_id, '_wp_attachment_image_alt', (string) $input['alt_text'] );
+				}
+
+				$set_featured = ! empty( $input['set_as_featured'] ) && $post_id_for_attachment > 0;
+				if ( $set_featured ) {
+					update_post_meta( $post_id_for_attachment, '_thumbnail_id', (int) $attachment_id );
+				}
+
+				$attachment   = get_post( $attachment_id );
+				$attached_url = wp_get_attachment_url( $attachment_id );
+				$meta         = wp_get_attachment_metadata( $attachment_id );
+				$sizes_out    = array();
+				if ( is_array( $meta ) && ! empty( $meta['sizes'] ) ) {
+					foreach ( $meta['sizes'] as $name => $s ) {
+						$sizes_out[ $name ] = array(
+							'file'   => isset( $s['file'] )      ? $s['file']      : null,
+							'width'  => isset( $s['width'] )     ? (int) $s['width']  : null,
+							'height' => isset( $s['height'] )    ? (int) $s['height'] : null,
+							'mime'   => isset( $s['mime-type'] ) ? $s['mime-type'] : null,
+						);
+					}
+				}
+
+				return array(
+					'attachment_id'  => (int) $attachment_id,
+					'url'            => $attached_url,
+					'mime_type'      => $attachment ? $attachment->post_mime_type : $mime,
+					'filename'       => isset( $meta['file'] ) ? basename( $meta['file'] ) : $file_array['name'],
+					'filesize_bytes' => $file_array['size'],
+					'width'          => isset( $meta['width'] )  ? (int) $meta['width']  : null,
+					'height'         => isset( $meta['height'] ) ? (int) $meta['height'] : null,
+					'sizes'          => $sizes_out,
+					'attached_to'    => $post_id_for_attachment > 0 ? $post_id_for_attachment : null,
+					'set_as_featured'=> $set_featured,
+					'alt_text'       => isset( $input['alt_text'] ) ? (string) $input['alt_text'] : null,
+				);
 			},
 		) );
 
@@ -1195,13 +1484,14 @@ add_action(
 
 		wp_register_ability( 'riot/update-page-slug', array(
 			'label' => 'Update page slug',
-			'description' => 'Rename a page\'s URL slug.',
+			'description' => 'Rename a page\'s URL slug. v1.9.12 §7: accepts either id or post_id.',
 			'category' => 'riot-data',
 			'input_schema' => array(
 				'type' => 'object',
-				'required' => array( 'id', 'slug' ),
+				'required' => array( 'slug' ),
 				'properties' => array(
-					'id' => array( 'type' => 'integer' ),
+					'id'      => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
+					'post_id' => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
 					'slug' => array( 'type' => 'string' ),
 					'expected_version' => array( 'type' => 'string', 'description' => 'Optional sha1 from a prior get-page read; rejected with version_conflict if stale.' ),
 				),
@@ -1210,7 +1500,8 @@ add_action(
 			'permission_callback' => $can_write,
 			'meta' => $mcp_public,
 			'execute_callback' => function ( $input ) {
-				$id = (int) $input['id'];
+				$id = riot_resolve_post_id( $input );
+				if ( $id <= 0 ) return riot_error( 'missing_post_id', 'id (or post_id) is required.', '' );
 				$post = get_post( $id );
 				if ( ! $post || 'page' !== $post->post_type ) return new WP_Error( 'not_found', 'Page not found.', array( 'status' => 404 ) );
 				$ver = riot_expected_version_check( $id, isset( $input['expected_version'] ) ? $input['expected_version'] : null );
@@ -1235,13 +1526,14 @@ add_action(
 
 		wp_register_ability( 'riot/replace-in-page', array(
 			'label' => 'Replace string in page',
-			'description' => 'Case-sensitive find/replace on a single post (any post type by ID).',
+			'description' => 'Case-sensitive find/replace on a single post (any post type by ID). v1.9.12 §7: accepts either id or post_id.',
 			'category' => 'riot-data',
 			'input_schema' => array(
 				'type' => 'object',
-				'required' => array( 'id', 'search', 'replace' ),
+				'required' => array( 'search', 'replace' ),
 				'properties' => array(
-					'id' => array( 'type' => 'integer' ),
+					'id'      => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
+					'post_id' => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
 					'search' => array( 'type' => 'string' ),
 					'replace' => array( 'type' => 'string' ),
 					'dry_run' => array( 'type' => 'boolean', 'default' => false ),
@@ -1252,7 +1544,8 @@ add_action(
 			'permission_callback' => $can_write,
 			'meta' => $mcp_public,
 			'execute_callback' => function ( $input ) {
-				$id = (int) $input['id'];
+				$id = riot_resolve_post_id( $input );
+				if ( $id <= 0 ) return riot_error( 'missing_post_id', 'id (or post_id) is required.', '' );
 				$search = (string) $input['search'];
 				$replace = (string) $input['replace'];
 				$dry_run = ! empty( $input['dry_run'] );
@@ -1272,6 +1565,28 @@ add_action(
 				$total = array_sum( $counts );
 				if ( $dry_run || 0 === $total ) {
 					return array( 'id' => $id, 'dry_run' => $dry_run, 'total_matches' => $total, 'counts' => $counts, 'written' => false );
+				}
+				// v1.9.2 §2: validate _elementor_data JSON BEFORE any write.
+				// str_replace can produce a value that breaks the JSON envelope
+				// (e.g. an unescaped " inside a widget html field's onclick=).
+				// Catch it here instead of letting Elementor render a critical
+				// error on the next page load.
+				if ( $counts['_elementor_data'] > 0 && is_string( $elementor_data ) ) {
+					json_decode( $new_elementor_data );
+					if ( JSON_ERROR_NONE !== json_last_error() ) {
+						$err_pos = function_exists( 'json_last_error_pos' ) ? (int) json_last_error_pos() : 0;
+						return riot_error(
+							'replace_would_break_json',
+							'Replacement would produce invalid JSON in _elementor_data and was not applied. No changes were written.',
+							'Common cause: replacement contains unescaped double-quote HTML attributes inside a widget html field. Use single-quote attributes (class=\'foo\') and HTML-entity-encode (&#39;) any inner apostrophes. See the riot/blynd server instructions for the full quoting/newline rules.',
+							array(
+								'json_error'         => json_last_error_msg(),
+								'json_error_pos'     => $err_pos > 0 ? $err_pos : null,
+								'excerpt'            => $err_pos > 0 ? substr( $new_elementor_data, max( 0, $err_pos - 80 ), 160 ) : null,
+								'replacement_length' => strlen( $new_elementor_data ),
+							)
+						);
+					}
 				}
 				if ( $counts['post_title'] + $counts['post_content'] + $counts['post_excerpt'] > 0 ) {
 					$update = array( 'ID' => $id );
@@ -1308,13 +1623,13 @@ add_action(
 
 		wp_register_ability( 'riot/update-post', array(
 			'label'       => 'Update post',
-			'description' => 'Generic post-field updater. Works on any post type by ID. Allowed fields: post_title, post_content, post_status, post_parent, post_excerpt, menu_order, post_password. Slug uses update-page-slug instead.',
+			'description' => 'Generic post-field updater. Works on any post type by ID. Allowed fields: post_title, post_content, post_status, post_parent, post_excerpt, menu_order, post_password. Slug uses update-page-slug instead. v1.9.12 §7: accepts either id or post_id.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
 				'type'     => 'object',
-				'required' => array( 'id' ),
 				'properties' => array(
-					'id'               => array( 'type' => 'integer' ),
+					'id'               => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
+					'post_id'          => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
 					'post_title'       => array( 'type' => 'string' ),
 					'post_content'     => array( 'type' => 'string' ),
 					'post_status'      => array( 'type' => 'string', 'description' => 'publish | draft | private | pending | trash' ),
@@ -1329,7 +1644,8 @@ add_action(
 			'permission_callback' => $can_write,
 			'meta' => $mcp_public,
 			'execute_callback' => function ( $input ) {
-				$id   = (int) $input['id'];
+				$id = riot_resolve_post_id( $input );
+				if ( $id <= 0 ) return riot_error( 'missing_post_id', 'id (or post_id) is required.', '' );
 				$post = get_post( $id );
 				if ( ! $post ) {
 					return new WP_Error( 'not_found', 'Post not found.', array( 'status' => 404 ) );
@@ -1385,13 +1701,13 @@ add_action(
 
 		wp_register_ability( 'riot/get-post-meta', array(
 			'label'       => 'Get post meta',
-			'description' => 'Read post meta value(s) by ID. Pass meta_key for one value or meta_keys for many in a single call. JSON-shaped values are parsed automatically (so _elementor_data returns as an array, not an encoded string). Pass raw=true to disable parsing.',
+			'description' => 'Read post meta value(s) by ID. Pass meta_key for one value or meta_keys for many in a single call. JSON-shaped values are parsed automatically (so _elementor_data returns as an array, not an encoded string). Pass raw=true to disable parsing. v1.9.12 §7: accepts either post_id or id.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
 				'type'     => 'object',
-				'required' => array( 'post_id' ),
 				'properties' => array(
-					'post_id'   => array( 'type' => 'integer' ),
+					'post_id'   => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
+					'id'        => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
 					'meta_key'  => array( 'type' => 'string', 'description' => 'Single meta key. Mutually exclusive with meta_keys.' ),
 					'meta_keys' => array( 'type' => 'array', 'items' => array( 'type' => 'string' ), 'description' => 'Multiple meta keys. Returns a meta object map keyed by name.' ),
 					'raw'       => array( 'type' => 'boolean', 'default' => false, 'description' => 'If true, return values exactly as stored without JSON parsing.' ),
@@ -1401,7 +1717,8 @@ add_action(
 			'permission_callback' => $can_read,
 			'meta' => $mcp_public,
 			'execute_callback' => function ( $input ) {
-				$post_id = (int) $input['post_id'];
+				$post_id = riot_resolve_post_id( $input );
+				if ( $post_id <= 0 ) return riot_error( 'missing_post_id', 'post_id (or id) is required.', '' );
 				$post    = get_post( $post_id );
 				if ( ! $post ) {
 					return new WP_Error( 'not_found', 'Post not found.' );
@@ -1452,18 +1769,20 @@ add_action(
 
 		wp_register_ability( 'riot/update-post-meta', array(
 			'label'       => 'Update post meta',
-			'description' => 'Set or delete a post meta value on any post by ID. Set value=null to delete the key. Covers Elementor data, page templates, ACF fields, anything custom. For multiple keys in one call use update-post-meta-bulk.',
+			'description' => 'Set or delete a post meta value on any post by ID. Set value=null to delete the key. Covers Elementor data, page templates, ACF fields, anything custom. For multiple keys in one call use update-post-meta-bulk. v1.9.12 §7: accepts either post_id or id.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
 				'type'     => 'object',
-				'required' => array( 'post_id', 'meta_key' ),
+				'required' => array( 'meta_key' ),
 				'properties' => array(
-					'post_id'    => array( 'type' => 'integer' ),
+					'post_id'    => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
+					'id'         => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
 					'meta_key'   => array( 'type' => 'string' ),
 					'meta_value' => array(
 						'description' => "The value to store. Behaviour varies by meta_key:\n\n- _elementor_data: Must be a compact JSON string (no pretty-printing). HTML inside widget `html` fields must use single-quote attributes only. No literal newlines inside HTML strings. Outer containers must have padding zeroed and must not include flex_direction or align_items.\n\n- _elementor_css: Pass empty string \"\" to invalidate Elementor's CSS cache. Required after every _elementor_data write (or use riot/clear-elementor-cache).\n\n- _elementor_edit_mode: Pass \"builder\" to ensure Elementor renders from _elementor_data. If missing or empty, WordPress serves post_content instead.\n\n- _wp_page_template: Use \"default\" for standard theme + Elementor, \"elementor_canvas\" for Elementor-only (no header/footer).\n\n- Other keys: string, number, boolean, or null to delete the key. Arrays/objects are serialized.",
 					),
 					'is_json'    => array( 'type' => 'boolean', 'description' => 'If true, meta_value is treated as a JSON string and the raw JSON is stored as-is (useful for _elementor_data). For native array/object writes prefer riot/update-post-meta-bulk.', 'default' => false ),
+					'raw'        => array( 'type' => 'boolean', 'description' => 'v1.9.5 §4: bytes-exact escape hatch. When true, meta_value (must be a string) is written DIRECTLY to wp_postmeta with no wp_slash and no maybe_serialize. Use for recovery paths where you have already prepared the exact storage representation (e.g. fixing a previously corrupted JSON value). Rejects meta_key starting with "_wp_" to avoid corrupting WordPress-managed keys. Ignored when meta_value is null (delete path is unaffected).', 'default' => false ),
 					'expected_version' => array( 'type' => 'string', 'description' => 'Optional sha1 from a prior get-post-meta read; rejected with version_conflict if stale.' ),
 				),
 			),
@@ -1471,9 +1790,11 @@ add_action(
 			'permission_callback' => $can_write,
 			'meta' => $mcp_public,
 			'execute_callback' => function ( $input ) {
-				$post_id  = (int) $input['post_id'];
+				$post_id = riot_resolve_post_id( $input );
+				if ( $post_id <= 0 ) return riot_error( 'missing_post_id', 'post_id (or id) is required.', '' );
 				$key      = sanitize_text_field( $input['meta_key'] );
 				$is_json  = ! empty( $input['is_json'] );
+				$raw_mode = ! empty( $input['raw'] );
 
 				if ( $key === '' ) return new WP_Error( 'empty_key', 'meta_key cannot be empty.' );
 
@@ -1498,6 +1819,65 @@ add_action(
 				}
 
 				$value = $input['meta_value'];
+
+				// v1.9.5 §4: bytes-exact write path. Bypasses wp_slash and
+				// maybe_serialize so callers in recovery scenarios can write
+				// the exact bytes they prepared. Guard against the WP-managed
+				// key namespace; require a string value.
+				if ( $raw_mode ) {
+					if ( 0 === strpos( $key, '_wp_' ) ) {
+						return riot_error(
+							'protected_key',
+							'raw mode is not allowed for meta_keys starting with "_wp_".',
+							'WordPress manages these keys; use update-post-meta without raw=true so WP handles slashing and serialization correctly.'
+						);
+					}
+					if ( ! is_string( $value ) ) {
+						return riot_error(
+							'raw_requires_string',
+							'raw=true requires meta_value to be a string (the exact bytes to store).',
+							'Convert your value to its on-disk representation (e.g. wp_json_encode() for JSON keys; serialize() for PHP arrays) and pass that string. Omit raw=true to let WP serialize arrays/objects normally.'
+						);
+					}
+					global $wpdb;
+					$row = $wpdb->get_row( $wpdb->prepare(
+						"SELECT meta_id FROM {$wpdb->postmeta} WHERE post_id = %d AND meta_key = %s ORDER BY meta_id ASC LIMIT 1",
+						$post_id,
+						$key
+					) );
+					if ( $row ) {
+						$wpdb->update(
+							$wpdb->postmeta,
+							array( 'meta_value' => $value ),
+							array( 'meta_id' => (int) $row->meta_id ),
+							array( '%s' ),
+							array( '%d' )
+						);
+					} else {
+						$wpdb->insert(
+							$wpdb->postmeta,
+							array( 'post_id' => $post_id, 'meta_key' => $key, 'meta_value' => $value ),
+							array( '%d', '%s', '%s' )
+						);
+					}
+					wp_cache_delete( $post_id, 'post_meta' );
+					if ( $key === '_elementor_data' ) {
+						riot_clear_elementor_for_post( $post_id );
+					} else {
+						clean_post_cache( $post_id );
+					}
+					$stored = get_post_meta( $post_id, $key, true );
+					return array(
+						'post_id'       => $post_id,
+						'meta_key'      => $key,
+						'action'        => 'update',
+						'raw'           => true,
+						'bytes_written' => strlen( $value ),
+						'stored_value'  => $stored,
+						'version_hash'  => riot_version_hash_post( $post_id, array( $key ) ),
+					);
+				}
+
 				if ( $is_json && is_string( $value ) ) {
 					// Store raw JSON string with WordPress slashing.
 					update_post_meta( $post_id, $key, wp_slash( $value ) );
@@ -1526,13 +1906,14 @@ add_action(
 
 		wp_register_ability( 'riot/update-post-meta-bulk', array(
 			'label'       => 'Update post meta (bulk)',
-			'description' => 'Set or delete multiple post meta values in a single call. Pass null to delete a key. Array/object values are JSON-encoded with wp_slash (correct for _elementor_data). Per-key failures are reported in "failed" without aborting the rest. Use this to write _elementor_data + _elementor_css + _elementor_edit_mode atomically.',
+			'description' => 'Set or delete multiple post meta values in a single call. Pass null to delete a key. Array/object values are JSON-encoded with wp_slash (correct for _elementor_data). Per-key failures are reported in "failed" without aborting the rest. Use this to write _elementor_data + _elementor_css + _elementor_edit_mode atomically. v1.9.12 §7: accepts either post_id or id.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
 				'type'     => 'object',
-				'required' => array( 'post_id', 'meta' ),
+				'required' => array( 'meta' ),
 				'properties' => array(
-					'post_id'          => array( 'type' => 'integer' ),
+					'post_id'          => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
+					'id'               => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
 					'meta'             => array( 'type' => 'object', 'description' => 'Object of { meta_key: value }. value=null deletes the key. Arrays/objects are JSON-encoded server-side; strings/scalars are stored as-is.' ),
 					'expected_version' => array( 'type' => 'string', 'description' => 'Optional sha1 from a prior get-post-meta read covering the same keys; rejected with version_conflict if stale.' ),
 					'idempotency_key'  => array( 'type' => 'string', 'description' => 'Replay protection within 5 min.' ),
@@ -1544,7 +1925,8 @@ add_action(
 			'execute_callback' => function ( $input ) {
 				$idem = isset( $input['idempotency_key'] ) ? (string) $input['idempotency_key'] : '';
 				return riot_idem_wrap( $idem, function () use ( $input ) {
-					$post_id = (int) $input['post_id'];
+					$post_id = riot_resolve_post_id( $input );
+					if ( $post_id <= 0 ) return riot_error( 'missing_post_id', 'post_id (or id) is required.', '' );
 					$post    = get_post( $post_id );
 					if ( ! $post ) return new WP_Error( 'not_found', 'Post not found.' );
 					if ( empty( $input['meta'] ) || ! is_array( $input['meta'] ) ) {
@@ -1630,16 +2012,21 @@ add_action(
 					$post = get_post( $post_id );
 					if ( ! $post ) return new WP_Error( 'not_found', 'Post not found.' );
 
-					delete_post_meta( $post_id, '_elementor_css' );
+					// v1.9.4 §6: route through the shared helper so the manual
+					// cache-clear ability runs all four layers (CSS meta,
+					// element_cache meta, on-disk CSS file, element_cache_unique_id
+					// option) — not just _elementor_css as in v1.9.2 and earlier.
+					riot_clear_elementor_for_post( $post_id );
 					$cleared[]       = '_elementor_css';
+					$cleared[]       = '_elementor_element_cache';
+					$cleared[]       = 'css_file:post-' . $post_id . '.css';
+					$cleared[]       = 'option:elementor_element_cache_unique_id';
 					$touched_posts[] = $post_id;
 
 					if ( $ensure_edit_mode ) {
 						update_post_meta( $post_id, '_elementor_edit_mode', 'builder' );
 						$cleared[] = '_elementor_edit_mode:builder';
 					}
-
-					clean_post_cache( $post_id );
 				} elseif ( 'all' === $scope || 'global' === $scope ) {
 					global $wpdb;
 					$rows_affected = $wpdb->delete( $wpdb->postmeta, array( 'meta_key' => '_elementor_css' ) );
@@ -1674,9 +2061,48 @@ add_action(
 			return current_user_can( 'manage_options' );
 		};
 
+		// v1.9.12 §9: when the WP debug log is empty or missing, errors may
+		// be going somewhere else. This helper probes the common PHP error
+		// destinations so the response tells the agent where to look next.
+		$riot_debug_log_diagnostic = function ( $log_path_expected ) {
+			$php_error_log = (string) @ini_get( 'error_log' );
+			$candidates = array_filter( array(
+				$php_error_log,
+				'/tmp/php_errors.log',
+				'/tmp/php-error.log',
+				'/var/log/php-fpm/error.log',
+				'/var/log/php-fpm/www-error.log',
+				'/var/log/php_errors.log',
+				'/var/log/httpd/error_log',
+				'/var/log/apache2/error.log',
+				'/var/log/nginx/error.log',
+			) );
+			$candidates = array_values( array_unique( $candidates ) );
+			$found = array();
+			foreach ( $candidates as $cand ) {
+				if ( '' !== $cand && $cand !== $log_path_expected && @is_file( $cand ) && @is_readable( $cand ) ) {
+					$found[] = array(
+						'path'       => $cand,
+						'size_bytes' => @filesize( $cand ) ?: 0,
+						'mtime'      => @filemtime( $cand ) ? gmdate( 'c', @filemtime( $cand ) ) : null,
+					);
+				}
+			}
+			return array(
+				'wp_debug'                => defined( 'WP_DEBUG' ) && WP_DEBUG,
+				'wp_debug_log'            => defined( 'WP_DEBUG_LOG' ) ? ( is_string( WP_DEBUG_LOG ) ? WP_DEBUG_LOG : (bool) WP_DEBUG_LOG ) : false,
+				'wp_debug_display'        => defined( 'WP_DEBUG_DISPLAY' ) && WP_DEBUG_DISPLAY,
+				'php_error_log'           => '' !== $php_error_log ? $php_error_log : null,
+				'alternative_logs_found'  => $found,
+				'recovery_hint'           => empty( $found )
+					? 'WP_DEBUG_LOG is on but the log file is empty. Errors may be suppressed entirely, or PHP-FPM may be writing them to a path this user cannot read. Check your hosting panel for an error log viewer.'
+					: 'WP_DEBUG_LOG is on but the log file is empty. Errors are likely being captured by PHP\'s own error_log() destination instead. Inspect alternative_logs_found for non-zero sizes.',
+			);
+		};
+
 		wp_register_ability( 'riot/read-debug-log', array(
 			'label'       => 'Read debug log',
-			'description' => 'Read the tail of wp-content/debug.log with safety caps and filters. Returns whether logging is enabled and the log file path so the agent can diagnose silent failures without SSH. Pass since_timestamp to read only new entries.',
+			'description' => 'Read the tail of wp-content/debug.log with safety caps and filters. Returns whether logging is enabled and the log file path so the agent can diagnose silent failures without SSH. Pass since_timestamp to read only new entries. v1.9.12 §9: when the log is missing or empty, also surfaces log_diagnostic with the PHP error_log path and any alternative logs found, so an agent that hits an empty default log knows immediately where else to look.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
 				'type'       => 'object',
@@ -1691,7 +2117,7 @@ add_action(
 			'output_schema' => array( 'type' => 'object' ),
 			'permission_callback' => $can_admin,
 			'meta' => $mcp_public,
-			'execute_callback' => function ( $input ) {
+			'execute_callback' => function ( $input ) use ( $riot_debug_log_diagnostic ) {
 				$log_enabled = defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG;
 				if ( defined( 'WP_DEBUG_LOG' ) && is_string( WP_DEBUG_LOG ) ) {
 					$log_path = WP_DEBUG_LOG;
@@ -1707,7 +2133,10 @@ add_action(
 						'debug_log_disabled',
 						'WP_DEBUG_LOG is not enabled.',
 						"Set define('WP_DEBUG_LOG', true); in wp-config.php (and define('WP_DEBUG', true);) to capture logs.",
-						array( 'log_path_expected' => $log_path )
+						array(
+							'log_path_expected' => $log_path,
+							'log_diagnostic'    => $riot_debug_log_diagnostic( $log_path ),
+						)
 					);
 				}
 				if ( ! $exists ) {
@@ -1719,6 +2148,7 @@ add_action(
 						'lines_returned' => 0,
 						'lines_truncated'=> false,
 						'entries'        => array(),
+						'log_diagnostic' => $riot_debug_log_diagnostic( $log_path ),
 					);
 				}
 
@@ -1770,7 +2200,7 @@ add_action(
 					);
 				}
 
-				return array(
+				$out = array(
 					'log_enabled'    => true,
 					'log_path'       => $log_path,
 					'log_writable'   => $writable,
@@ -1779,6 +2209,14 @@ add_action(
 					'lines_truncated'=> strlen( $buf ) >= $max_bytes,
 					'entries'        => $entries,
 				);
+				// v1.9.12 §9: surface log_diagnostic whenever the log appears
+				// uninformative (zero bytes, or no entries after filtering).
+				// Cheap to compute and crucial when the agent hits a dead
+				// default log but errors clearly exist elsewhere.
+				if ( 0 === (int) $size || 0 === count( $entries ) ) {
+					$out['log_diagnostic'] = $riot_debug_log_diagnostic( $log_path );
+				}
+				return $out;
 			},
 		) );
 
@@ -1989,6 +2427,149 @@ add_action(
 			},
 		) );
 
+		/* ------------------ v1.9.4: RENDER PROBE ------------------ */
+
+		// v1.9.4 §3: replaces the "load the page in a separate browser tool to
+		// verify the write didn't break the page" loop with a single round
+		// trip. Hits the post's permalink via wp_remote_get against the
+		// internal loopback URL, parses the response, and reports the four
+		// things a post-write verifier actually needs: did the request
+		// succeed, did Elementor render, did WP throw a critical error, and
+		// (when WP_DEBUG_DISPLAY is on) a short excerpt of any fatal trace.
+		wp_register_ability( 'riot/render-probe', array(
+			'label'       => 'Render probe',
+			'description' => 'Fetch a page over HTTP loopback and report whether it renders correctly. Pass post_id (preferred — resolves the permalink automatically) or url (any URL on this site). Returns http_status, body_length, elementor_rendered (was an .elementor container present?), critical_error_detected (was the WP "There has been a critical error" template served?), title, first_h1, fatal_excerpt (first 300 chars of any visible fatal trace when WP_DEBUG_DISPLAY is on), and duration_ms. Use after any Elementor write to close the loop in one call instead of switching to a browser tool.',
+			'category'    => 'riot-data',
+			'input_schema' => array(
+				'type'       => 'object',
+				'properties' => array(
+					'post_id' => array( 'type' => 'integer', 'description' => 'Resolve permalink via get_permalink(). One of post_id or url is required.' ),
+					'url'     => array( 'type' => 'string', 'description' => 'Absolute URL on this site. Mutually exclusive with post_id.' ),
+					'wait_ms' => array( 'type' => 'integer', 'default' => 0, 'description' => 'Sleep this many ms before probing. Useful right after a write where on-disk caches need a moment to invalidate. Cap 5000.' ),
+				),
+			),
+			'output_schema' => array( 'type' => 'object' ),
+			'permission_callback' => $can_read,
+			'meta' => $mcp_public,
+			'execute_callback' => function ( $input ) {
+				$post_id = isset( $input['post_id'] ) ? (int) $input['post_id'] : 0;
+				$url     = isset( $input['url'] ) ? (string) $input['url'] : '';
+				$wait_ms = isset( $input['wait_ms'] ) ? max( 0, min( 5000, (int) $input['wait_ms'] ) ) : 0;
+
+				if ( $post_id <= 0 && '' === $url ) {
+					return riot_error( 'missing_target', 'Provide post_id or url.', 'Pass post_id (preferred) so the plugin resolves the canonical permalink; otherwise pass an absolute URL on this site.' );
+				}
+
+				if ( $post_id > 0 ) {
+					$post = get_post( $post_id );
+					if ( ! $post ) {
+						return riot_error( 'not_found', 'Post not found.', 'Confirm post_id with riot/resolve-slug or riot/list-pages.' );
+					}
+					$url = get_permalink( $post_id );
+					if ( ! $url ) {
+						return riot_error( 'no_permalink', 'Could not resolve a permalink for the post.', 'The post may be in a status (draft/trash) that does not expose a public URL. Probe by url= instead.' );
+					}
+				}
+
+				// Constrain to same-host probes. Loopback only — prevents
+				// using the plugin as an SSRF stepping stone.
+				$home_host    = wp_parse_url( home_url(), PHP_URL_HOST );
+				$target_host  = wp_parse_url( $url, PHP_URL_HOST );
+				if ( ! $target_host || strtolower( (string) $target_host ) !== strtolower( (string) $home_host ) ) {
+					return riot_error( 'cross_host_probe_rejected', 'render-probe only fetches URLs on this site\'s own host.', 'Pass post_id or a URL whose host matches home_url(). Cross-host fetching is intentionally disabled.' );
+				}
+
+				if ( $wait_ms > 0 ) {
+					usleep( $wait_ms * 1000 );
+				}
+
+				$start = microtime( true );
+				$resp  = wp_remote_get( $url, array(
+					'timeout'     => 10,
+					'redirection' => 3,
+					'sslverify'   => false, // loopback often uses a cert the host itself doesn't trust
+					'user-agent'  => 'riot/render-probe (mcp-toolkit-for-elementor/1.9.4)',
+					'headers'     => array(
+						'Accept'          => 'text/html,application/xhtml+xml',
+						'Accept-Language' => 'en',
+						'Cache-Control'   => 'no-cache',
+					),
+				) );
+				$duration_ms = (int) round( ( microtime( true ) - $start ) * 1000 );
+
+				if ( is_wp_error( $resp ) ) {
+					return array(
+						'url'                     => $url,
+						'http_status'             => null,
+						'body_length'             => 0,
+						'elementor_rendered'      => false,
+						'critical_error_detected' => false,
+						'title'                   => null,
+						'first_h1'                => null,
+						'fatal_excerpt'           => null,
+						'duration_ms'             => $duration_ms,
+						'transport_error'         => $resp->get_error_message(),
+					);
+				}
+
+				$status = (int) wp_remote_retrieve_response_code( $resp );
+				$body   = (string) wp_remote_retrieve_body( $resp );
+				$len    = strlen( $body );
+
+				// Critical-error template detection. WP outputs a
+				// <div class="wp-die-message"> wrapper on fatal_handler
+				// rendering, plus the visible header text used since 5.2.
+				$critical = ( false !== strpos( $body, 'wp-die-message' ) )
+					|| ( false !== strpos( $body, 'There has been a critical error on this website' ) );
+
+				// Elementor render detection. Modern Elementor emits at
+				// least one element with class="elementor" plus a
+				// data-elementor-type attribute on the document container.
+				// Either signal is sufficient — both is the typical case.
+				$elementor_rendered = ( false !== strpos( $body, 'class="elementor' ) )
+					|| ( false !== strpos( $body, 'data-elementor-type=' ) );
+
+				$title = null;
+				if ( preg_match( '#<title[^>]*>(.*?)</title>#is', $body, $m ) ) {
+					$title = trim( html_entity_decode( wp_strip_all_tags( $m[1] ), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+					if ( '' === $title ) $title = null;
+				}
+
+				$first_h1 = null;
+				if ( preg_match( '#<h1[^>]*>(.*?)</h1>#is', $body, $m ) ) {
+					$first_h1 = trim( html_entity_decode( wp_strip_all_tags( $m[1] ), ENT_QUOTES | ENT_HTML5, 'UTF-8' ) );
+					if ( '' === $first_h1 ) $first_h1 = null;
+				}
+
+				// Fatal-trace extraction. Only meaningful when
+				// WP_DEBUG_DISPLAY is on; otherwise the body has no trace.
+				// Look for the classic "Fatal error:" / "Uncaught" markers
+				// and snip ~300 chars from the first occurrence.
+				$fatal_excerpt = null;
+				if ( $critical || $status >= 500 ) {
+					foreach ( array( 'Fatal error:', 'Uncaught ', 'PHP Parse error', 'TypeError' ) as $needle ) {
+						$pos = strpos( $body, $needle );
+						if ( false !== $pos ) {
+							$fatal_excerpt = trim( wp_strip_all_tags( substr( $body, $pos, 300 ) ) );
+							break;
+						}
+					}
+				}
+
+				return array(
+					'url'                     => $url,
+					'http_status'             => $status,
+					'body_length'             => $len,
+					'elementor_rendered'      => (bool) $elementor_rendered,
+					'critical_error_detected' => (bool) $critical,
+					'title'                   => $title,
+					'first_h1'                => $first_h1,
+					'fatal_excerpt'           => $fatal_excerpt,
+					'duration_ms'             => $duration_ms,
+				);
+			},
+		) );
+
 		wp_register_ability( 'riot/cron-state', array(
 			'label'       => 'WP-Cron state',
 			'description' => 'Inspect WP-Cron: list scheduled events, get next-run time, check if cron is disabled, or run a specific event now. Use to diagnose silent scheduled work that never happens.',
@@ -2133,17 +2714,510 @@ add_action(
 			},
 		) );
 
+		/* ------------------ v1.9.6: PLUGIN MANAGEMENT ------------------ */
+
+		// v1.9.6: list/install/update for regular (non-MU) plugins. The
+		// permission gates (install_plugins / update_plugins) are exactly the
+		// caps the WP admin Plugins screen uses, so this surface adds no new
+		// authorization risk — it just exposes existing admin functionality
+		// over MCP. The self-install/self-update guards exist because the
+		// active PHP file cannot be safely replaced mid-request.
+
+		wp_register_ability( 'riot/list-installed-plugins', array(
+			'label'       => 'List installed plugins',
+			'description' => 'Returns every installed (non-MU) plugin with file, name, version, active state, and whether an update is available. Use riot/list-mu-plugins for must-use plugins and drop-ins.',
+			'category'    => 'riot-data',
+			'input_schema' => array(
+				'type'       => 'object',
+				'properties' => array(
+					'refresh_updates' => array( 'type' => 'boolean', 'default' => false, 'description' => 'When true, force wp_update_plugins() to refresh the update-available transient before reading. Adds a wp.org round trip; off by default for speed.' ),
+				),
+			),
+			'output_schema' => array( 'type' => 'object' ),
+			'permission_callback' => function () { return current_user_can( 'install_plugins' ); },
+			'meta' => $mcp_public,
+			'execute_callback' => function ( $input ) {
+				if ( ! function_exists( 'get_plugins' ) ) {
+					require_once ABSPATH . 'wp-admin/includes/plugin.php';
+				}
+				if ( ! empty( $input['refresh_updates'] ) ) {
+					wp_clean_plugins_cache( true );
+					if ( function_exists( 'wp_update_plugins' ) ) {
+						wp_update_plugins();
+					}
+				}
+				$plugins = get_plugins();
+				$active  = (array) get_option( 'active_plugins', array() );
+				$net_active = is_multisite() ? (array) get_site_option( 'active_sitewide_plugins', array() ) : array();
+				$update_data = get_site_transient( 'update_plugins' );
+				$updates = isset( $update_data->response ) && is_array( $update_data->response ) ? $update_data->response : array();
+				$out = array();
+				foreach ( $plugins as $file => $data ) {
+					$update_obj = isset( $updates[ $file ] ) ? $updates[ $file ] : null;
+					$out[] = array(
+						'file'             => $file,
+						'name'             => isset( $data['Name'] ) ? $data['Name'] : $file,
+						'version'          => isset( $data['Version'] ) ? $data['Version'] : null,
+						'description'      => isset( $data['Description'] ) ? wp_strip_all_tags( $data['Description'] ) : '',
+						'author'           => isset( $data['Author'] ) ? wp_strip_all_tags( $data['Author'] ) : '',
+						'active'           => in_array( $file, $active, true ),
+						'network_active'   => isset( $net_active[ $file ] ),
+						'update_available' => null !== $update_obj,
+						'latest_version'   => $update_obj ? ( isset( $update_obj->new_version ) ? $update_obj->new_version : null ) : null,
+						'update_package'   => $update_obj ? ( isset( $update_obj->package ) ? $update_obj->package : null ) : null,
+					);
+				}
+				return array(
+					'plugins'             => $out,
+					'count'               => count( $out ),
+					'self_plugin_file'    => plugin_basename( __FILE__ ),
+					'file_mods_disabled'  => defined( 'DISALLOW_FILE_MODS' ) && DISALLOW_FILE_MODS,
+					'filesystem_method'   => function_exists( 'get_filesystem_method' ) ? get_filesystem_method() : 'unknown',
+				);
+			},
+		) );
+
+		// Shared helper for install + update: peek into a downloaded zip and
+		// return its top-level folder name, so we can refuse to clobber the
+		// running plugin's own directory before any deploy happens.
+		//
+		// v1.9.9: tries ZipArchive (PHP zip extension) first, then falls
+		// back to PclZip (pure-PHP, ships with WP core in
+		// wp-admin/includes/class-pclzip.php). This mirrors WordPress's own
+		// unzip_file() behavior — many managed hosts ship without the zip
+		// extension, and WP itself uses PclZip in that case.
+		$riot_zip_top_folder = function ( $local_zip_path ) {
+			// Preferred path: ZipArchive (faster, lower memory).
+			if ( class_exists( 'ZipArchive' ) ) {
+				$zip = new ZipArchive();
+				if ( true === $zip->open( $local_zip_path ) ) {
+					$first = $zip->getNameIndex( 0 );
+					$zip->close();
+					if ( ! is_string( $first ) || '' === $first ) {
+						return new WP_Error( 'zip_empty', 'Plugin zip appears to be empty.', array( 'reader' => 'ZipArchive' ) );
+					}
+					$parts = explode( '/', $first );
+					return $parts[0];
+				}
+				// fall through to PclZip on open failure
+			}
+			// Fallback: PclZip (ships with WordPress core).
+			if ( ! class_exists( 'PclZip' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/class-pclzip.php';
+			}
+			if ( ! class_exists( 'PclZip' ) ) {
+				return new WP_Error( 'no_zip_reader', 'Neither ZipArchive nor PclZip is available to read the plugin zip.', array( 'recovery_hint' => 'WordPress core ships PclZip at wp-admin/includes/class-pclzip.php — this should never be missing. Reinstall WordPress core.' ) );
+			}
+			$archive = new \PclZip( $local_zip_path );
+			$list = $archive->listContent();
+			if ( ! is_array( $list ) || empty( $list ) ) {
+				$err = method_exists( $archive, 'errorInfo' ) ? (string) $archive->errorInfo( true ) : '';
+				return new WP_Error( 'zip_open_failed', 'Could not read plugin zip via PclZip.', array( 'recovery_hint' => 'Confirm the file is a valid zip.', 'pclzip_error' => $err ) );
+			}
+			$first_entry = isset( $list[0]['filename'] ) ? (string) $list[0]['filename'] : '';
+			if ( '' === $first_entry ) {
+				return new WP_Error( 'zip_empty', 'Plugin zip appears to be empty.', array( 'reader' => 'PclZip' ) );
+			}
+			$parts = explode( '/', $first_entry );
+			return $parts[0];
+		};
+
+		// Shared pre-flight: capability already checked by permission_callback;
+		// here we check site-level constants and filesystem mode.
+		$riot_plugin_writes_allowed = function () {
+			if ( defined( 'DISALLOW_FILE_MODS' ) && DISALLOW_FILE_MODS ) {
+				return riot_error(
+					'file_mods_disabled',
+					'DISALLOW_FILE_MODS is enabled on this site.',
+					'Remove the DISALLOW_FILE_MODS constant from wp-config.php to enable plugin install/update via MCP. This is the same gate that disables the WP admin Plugins UI.'
+				);
+			}
+			if ( ! function_exists( 'get_filesystem_method' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/file.php';
+			}
+			$method = get_filesystem_method();
+			if ( 'direct' !== $method ) {
+				return riot_error(
+					'non_direct_filesystem',
+					'WP filesystem method is "' . $method . '", not "direct".',
+					'Plugin install via MCP requires FS_METHOD=direct so PHP can write to wp-content/plugins without an FTP/SSH credentials prompt. Set FS_METHOD in wp-config.php, fix the wp-content/plugins directory permissions so the PHP user can write to it, or use the WP admin Upload Plugin UI instead.'
+				);
+			}
+			return true;
+		};
+
+		// v1.9.8: resolve a plugin zip from either a URL or a base64-encoded
+		// blob to a local temp path. Caller is responsible for @unlink on the
+		// returned path. Returns string path on success, WP_Error on failure.
+		// `source` is inferred when absent: url present → "url"; data present
+		// → "base64"; otherwise an error is returned.
+		$riot_resolve_plugin_zip = function ( $input, $max_bytes = 67108864 ) {
+			$source = isset( $input['source'] ) ? (string) $input['source'] : '';
+			if ( '' === $source ) {
+				if ( ! empty( $input['url'] ) ) {
+					$source = 'url';
+				} elseif ( ! empty( $input['data'] ) ) {
+					$source = 'base64';
+				}
+			}
+			if ( ! function_exists( 'download_url' ) || ! function_exists( 'wp_tempnam' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/file.php';
+			}
+
+			if ( 'url' === $source ) {
+				if ( empty( $input['url'] ) ) {
+					return riot_error( 'missing_url', 'source=url requires url.', '' );
+				}
+				$url = (string) $input['url'];
+				if ( ! preg_match( '#^https?://#i', $url ) ) {
+					return riot_error( 'invalid_url', 'url must be an absolute http(s) URL.', '' );
+				}
+				$tmp = download_url( $url, 60 );
+				if ( is_wp_error( $tmp ) ) return $tmp;
+				if ( filesize( $tmp ) > $max_bytes ) {
+					$size = filesize( $tmp );
+					@unlink( $tmp );
+					return riot_error( 'too_large', sprintf( 'Downloaded zip is %d bytes; limit is %d.', $size, $max_bytes ), 'Raise max_bytes or pick a smaller zip.' );
+				}
+				return $tmp;
+			}
+
+			if ( 'base64' === $source ) {
+				if ( empty( $input['data'] ) || ! is_string( $input['data'] ) ) {
+					return riot_error( 'missing_data', 'source=base64 requires data (base64-encoded plugin zip).', '' );
+				}
+				$b64 = preg_replace( '#^data:[^;]+;base64,#i', '', (string) $input['data'] );
+				$decoded = base64_decode( (string) $b64, true );
+				if ( false === $decoded ) {
+					return riot_error( 'invalid_base64', 'data is not valid base64.', '' );
+				}
+				if ( strlen( $decoded ) > $max_bytes ) {
+					return riot_error( 'too_large', sprintf( 'Decoded payload is %d bytes; limit is %d.', strlen( $decoded ), $max_bytes ), 'Raise max_bytes or pick a smaller zip.' );
+				}
+				$tmp = wp_tempnam( 'plugin-' . wp_generate_uuid4() . '.zip' );
+				if ( ! $tmp ) {
+					return riot_error( 'tmpfile_failed', 'wp_tempnam returned empty.', '' );
+				}
+				if ( false === file_put_contents( $tmp, $decoded ) ) {
+					@unlink( $tmp );
+					return riot_error( 'tmpfile_write_failed', 'Could not write decoded bytes to temp file.', '' );
+				}
+				return $tmp;
+			}
+
+			return riot_error( 'missing_source', 'Provide source ("url" or "base64") together with url or data.', 'Pass source="url" + url=..., or source="base64" + data=<base64-encoded-zip>.' );
+		};
+
+		wp_register_ability( 'riot/install-plugin', array(
+			'label'       => 'Install plugin',
+			'description' => 'Install a plugin from either a zip URL (source=url) or a base64-encoded zip blob (source=base64, v1.9.8). WP unpacks into wp-content/plugins and returns the resulting plugin file path (the WP-internal identifier used by activate-plugin / update-plugin). Pass overwrite=true to re-install over an existing plugin (e.g. to deploy a new build of your own plugin from CI). Installing or overwriting THIS plugin (mcp-toolkit-for-elementor) is refused by default; pass allow_self_update=true (v1.9.11) to opt in. WP itself supports self-updates via Plugins → Update Now — the same flow is safe here, but the flag exists so a stray call cannot accidentally redeploy this plugin.',
+			'category'    => 'riot-data',
+			'input_schema' => array(
+				'type'     => 'object',
+				// v1.9.8: neither url nor data is strictly required at the
+				// schema level. The resolver enforces "source + payload" and
+				// infers source when only url or data is given.
+				'properties' => array(
+					'source'            => array( 'type' => 'string', 'description' => '"url" or "base64". Optional — inferred from url/data when omitted.' ),
+					'url'               => array( 'type' => 'string', 'description' => 'Absolute HTTP(S) URL of the plugin .zip. Required when source=url.' ),
+					'data'              => array( 'type' => 'string', 'description' => 'Base64-encoded plugin zip. Required when source=base64. v1.9.8 — use this to deploy a local zip without an external URL.' ),
+					'activate'          => array( 'type' => 'boolean', 'default' => false, 'description' => 'Activate the plugin after install. Skipped if install fails.' ),
+					'overwrite'         => array( 'type' => 'boolean', 'default' => false, 'description' => 'Replace an existing plugin folder if it already exists. Required when re-deploying an already-installed plugin via this ability.' ),
+					'allow_self_update' => array( 'type' => 'boolean', 'default' => false, 'description' => 'v1.9.11: opt in to allow this call to overwrite THIS plugin (mcp-toolkit-for-elementor) on disk. Default rejects to prevent stray calls from redeploying the toolkit. The actual mechanics are the same as WP admin\'s Plugins → Update Now on the active plugin.' ),
+					'max_bytes'         => array( 'type' => 'integer', 'default' => 67108864, 'description' => 'Per-call size cap on the (decoded) zip. Default 64MB. Reject larger payloads before any disk write.' ),
+				),
+			),
+			'output_schema' => array( 'type' => 'object' ),
+			'permission_callback' => function () { return current_user_can( 'install_plugins' ); },
+			'meta' => $mcp_public,
+			'execute_callback' => function ( $input ) use ( $riot_zip_top_folder, $riot_plugin_writes_allowed, $riot_resolve_plugin_zip ) {
+				$pre = $riot_plugin_writes_allowed();
+				if ( is_wp_error( $pre ) ) return $pre;
+
+				$activate  = ! empty( $input['activate'] );
+				$overwrite = ! empty( $input['overwrite'] );
+				$allow_self = ! empty( $input['allow_self_update'] );
+				$max_bytes = isset( $input['max_bytes'] ) ? max( 1, (int) $input['max_bytes'] ) : 67108864;
+
+				if ( ! function_exists( 'get_plugins' ) )          require_once ABSPATH . 'wp-admin/includes/plugin.php';
+				if ( ! class_exists( 'Plugin_Upgrader' ) )         require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+				if ( ! class_exists( 'WP_Ajax_Upgrader_Skin' ) )   require_once ABSPATH . 'wp-admin/includes/class-wp-ajax-upgrader-skin.php';
+
+				$tmp = $riot_resolve_plugin_zip( $input, $max_bytes );
+				if ( is_wp_error( $tmp ) ) return $tmp;
+
+				$top = $riot_zip_top_folder( $tmp );
+				if ( is_wp_error( $top ) ) { @unlink( $tmp ); return $top; }
+
+				$self_folder = dirname( plugin_basename( __FILE__ ) );
+				if ( $self_folder === $top && ! $allow_self ) {
+					@unlink( $tmp );
+					return riot_error(
+						'self_install_prohibited',
+						'Installing or overwriting THIS plugin (' . $self_folder . ') via MCP is refused by default.',
+						'Pass allow_self_update=true (v1.9.11) to opt in. This is the same mechanic WP admin Plugins → Update Now uses on the active plugin; it works in practice because PHP loads the active file into memory at request start.'
+					);
+				}
+
+				$skin     = new \WP_Ajax_Upgrader_Skin();
+				$upgrader = new \Plugin_Upgrader( $skin );
+				$result   = $upgrader->install( $tmp, array(
+					'overwrite_package' => $overwrite,
+					'clear_destination' => $overwrite,
+				) );
+				@unlink( $tmp );
+
+				if ( is_wp_error( $result ) )                  return $result;
+				if ( is_wp_error( $skin->result ) )            return $skin->result;
+				if ( false === $result || $skin->get_errors()->has_errors() ) {
+					return riot_error(
+						'install_failed',
+						'Plugin install failed.',
+						'WP messages: ' . implode( '; ', (array) $skin->get_error_messages() )
+					);
+				}
+
+				$installed_file = $upgrader->plugin_info();
+				if ( ! $installed_file ) {
+					return riot_error( 'install_unknown', 'Install completed but the resulting plugin file could not be determined.', 'Call riot/list-installed-plugins to find the new entry.' );
+				}
+
+				$activated = false;
+				$activation_error = null;
+				if ( $activate ) {
+					$act = activate_plugin( $installed_file );
+					if ( is_wp_error( $act ) ) {
+						$activation_error = $act->get_error_message();
+					} else {
+						$activated = true;
+					}
+				}
+
+				$plugins = get_plugins();
+				$meta    = isset( $plugins[ $installed_file ] ) ? $plugins[ $installed_file ] : array();
+
+				return array(
+					'installed'        => true,
+					'plugin_file'      => $installed_file,
+					'name'             => isset( $meta['Name'] ) ? $meta['Name'] : null,
+					'version'          => isset( $meta['Version'] ) ? $meta['Version'] : null,
+					'overwrite_used'   => $overwrite,
+					'activated'        => $activated,
+					'activation_error' => $activation_error,
+				);
+			},
+		) );
+
+		wp_register_ability( 'riot/update-plugin', array(
+			'label'       => 'Update plugin',
+			'description' => 'Update an installed plugin. Three modes: (1) wp.org — pass plugin only and the latest version from wp.org is fetched via Plugin_Upgrader::upgrade(); (2) zip url — pass plugin and url (or source="url" + url) and the provided zip is installed with overwrite=true; (3) base64 — pass plugin and source="base64" + data=<base64-encoded-zip> (v1.9.8) to deploy a local zip without external hosting. Self-update of THIS plugin (mcp-toolkit-for-elementor) is refused by default; pass allow_self_update=true (v1.9.11) to opt in.',
+			'category'    => 'riot-data',
+			'input_schema' => array(
+				'type'     => 'object',
+				'required' => array( 'plugin' ),
+				'properties' => array(
+					'plugin'            => array( 'type' => 'string', 'description' => 'Plugin file path as reported by riot/list-installed-plugins, e.g. "elementor/elementor.php".' ),
+					'source'            => array( 'type' => 'string', 'description' => '"url" or "base64". Optional — inferred from url/data when omitted. Absent: wp.org upgrade.' ),
+					'url'               => array( 'type' => 'string', 'description' => 'Plugin zip URL. Triggers overwrite-install instead of the wp.org path.' ),
+					'data'              => array( 'type' => 'string', 'description' => 'Base64-encoded plugin zip (v1.9.8). Triggers overwrite-install. Use to deploy a local build without external hosting.' ),
+					'allow_self_update' => array( 'type' => 'boolean', 'default' => false, 'description' => 'v1.9.11: opt in to allow this call to update THIS plugin (mcp-toolkit-for-elementor) in place. Default rejects so stray calls cannot accidentally redeploy the toolkit. The mechanics are the same as WP admin\'s Plugins → Update Now on the active plugin.' ),
+					'max_bytes'         => array( 'type' => 'integer', 'default' => 67108864, 'description' => 'Per-call size cap on the (decoded) zip. Default 64MB.' ),
+				),
+			),
+			'output_schema' => array( 'type' => 'object' ),
+			'permission_callback' => function () { return current_user_can( 'update_plugins' ); },
+			'meta' => $mcp_public,
+			'execute_callback' => function ( $input ) use ( $riot_zip_top_folder, $riot_plugin_writes_allowed, $riot_resolve_plugin_zip ) {
+				$pre = $riot_plugin_writes_allowed();
+				if ( is_wp_error( $pre ) ) return $pre;
+
+				$plugin_file = (string) $input['plugin'];
+				$max_bytes   = isset( $input['max_bytes'] ) ? max( 1, (int) $input['max_bytes'] ) : 67108864;
+				$allow_self  = ! empty( $input['allow_self_update'] );
+
+				if ( '' === $plugin_file ) {
+					return riot_error( 'missing_plugin', 'plugin (the plugin file path) is required.', 'List installed plugins via riot/list-installed-plugins to find the file path.' );
+				}
+				if ( plugin_basename( __FILE__ ) === $plugin_file && ! $allow_self ) {
+					return riot_error(
+						'self_update_prohibited',
+						'Updating THIS plugin (' . $plugin_file . ') via MCP is refused by default.',
+						'Pass allow_self_update=true (v1.9.11) to opt in. The mechanics are the same as WP admin Plugins → Update Now on the active plugin: PHP has the current file content in memory for this request, the upgrader replaces files on disk, and the next request picks up the new code.'
+					);
+				}
+
+				if ( ! function_exists( 'get_plugins' ) )        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+				if ( ! function_exists( 'download_url' ) )       require_once ABSPATH . 'wp-admin/includes/file.php';
+				if ( ! class_exists( 'Plugin_Upgrader' ) )       require_once ABSPATH . 'wp-admin/includes/class-wp-upgrader.php';
+				if ( ! class_exists( 'WP_Ajax_Upgrader_Skin' ) ) require_once ABSPATH . 'wp-admin/includes/class-wp-ajax-upgrader-skin.php';
+
+				$plugins = get_plugins();
+				if ( ! isset( $plugins[ $plugin_file ] ) ) {
+					return riot_error( 'not_installed', 'No plugin matches "' . $plugin_file . '".', 'Confirm the file path with riot/list-installed-plugins.' );
+				}
+				$previous_version = isset( $plugins[ $plugin_file ]['Version'] ) ? $plugins[ $plugin_file ]['Version'] : null;
+
+				$skin     = new \WP_Ajax_Upgrader_Skin();
+				$upgrader = new \Plugin_Upgrader( $skin );
+
+				// Explicit-zip mode: any of source / url / data → resolve to a
+				// local path and overwrite-install. v1.9.8 added base64 support.
+				$explicit_zip = ! empty( $input['source'] ) || ! empty( $input['url'] ) || ! empty( $input['data'] );
+
+				if ( $explicit_zip ) {
+					$tmp = $riot_resolve_plugin_zip( $input, $max_bytes );
+					if ( is_wp_error( $tmp ) ) return $tmp;
+					$top = $riot_zip_top_folder( $tmp );
+					if ( is_wp_error( $top ) ) { @unlink( $tmp ); return $top; }
+					$self_folder = dirname( plugin_basename( __FILE__ ) );
+					if ( $self_folder === $top && ! $allow_self ) {
+						@unlink( $tmp );
+						return riot_error(
+							'self_update_prohibited',
+							'The zip\'s top folder (' . $top . ') matches THIS plugin. Self-update via MCP is refused by default.',
+							'Pass allow_self_update=true (v1.9.11) to opt in.'
+						);
+					}
+					$result = $upgrader->install( $tmp, array(
+						'overwrite_package' => true,
+						'clear_destination' => true,
+					) );
+					@unlink( $tmp );
+				} else {
+					// wp.org mode — refresh transient then upgrade.
+					wp_clean_plugins_cache( true );
+					if ( function_exists( 'wp_update_plugins' ) ) wp_update_plugins();
+					$update_data = get_site_transient( 'update_plugins' );
+					if ( ! isset( $update_data->response[ $plugin_file ] ) ) {
+						return riot_error(
+							'no_update_available',
+							'wp.org reports no update available for ' . $plugin_file . '.',
+							'Pass url= to force-install a specific zip (e.g. for non-wp.org plugins or to deploy a custom build).'
+						);
+					}
+					$result = $upgrader->upgrade( $plugin_file );
+				}
+
+				if ( is_wp_error( $result ) )       return $result;
+				if ( is_wp_error( $skin->result ) ) return $skin->result;
+				if ( false === $result || $skin->get_errors()->has_errors() ) {
+					return riot_error(
+						'update_failed',
+						'Plugin update failed.',
+						'WP messages: ' . implode( '; ', (array) $skin->get_error_messages() )
+					);
+				}
+
+				wp_clean_plugins_cache( true );
+				$plugins_after = get_plugins();
+				$new_version   = isset( $plugins_after[ $plugin_file ]['Version'] ) ? $plugins_after[ $plugin_file ]['Version'] : null;
+
+				return array(
+					'updated'          => true,
+					'plugin_file'      => $plugin_file,
+					'previous_version' => $previous_version,
+					'new_version'      => $new_version,
+					'source'           => $explicit_zip ? ( ! empty( $input['data'] ) || ( isset( $input['source'] ) && 'base64' === $input['source'] ) ? 'base64' : 'url' ) : 'wp_org',
+				);
+			},
+		) );
+
+		// v1.9.10: delete an installed plugin. Closes the
+		// install/update/delete loop so test plugins, abandoned dependencies,
+		// and CI scratch installs can all be cleaned up through MCP. Permission
+		// is delete_plugins — exactly the cap the WP admin Delete link uses.
+		// Refuses to delete THIS plugin (would terminate the MCP server while
+		// it's running).
+		wp_register_ability( 'riot/delete-plugin', array(
+			'label'       => 'Delete plugin',
+			'description' => 'Uninstall an installed plugin. Auto-deactivates first if the plugin is active. Requires confirm=true to fire (safety latch — a typo on plugin path should not silently delete something). Refuses to delete THIS plugin (mcp-toolkit-for-elementor); use the WP admin Plugins screen for that. Plugins that register an uninstall hook will run it; their data may or may not be removed depending on the plugin\'s implementation.',
+			'category'    => 'riot-data',
+			'input_schema' => array(
+				'type'     => 'object',
+				'required' => array( 'plugin', 'confirm' ),
+				'properties' => array(
+					'plugin'  => array( 'type' => 'string', 'description' => 'Plugin file path as reported by riot/list-installed-plugins, e.g. "akismet/akismet.php".' ),
+					'confirm' => array( 'type' => 'boolean', 'description' => 'Must be true. Safety latch against accidental deletion.' ),
+				),
+			),
+			'output_schema' => array( 'type' => 'object' ),
+			'permission_callback' => function () { return current_user_can( 'delete_plugins' ); },
+			'meta' => $mcp_public,
+			'execute_callback' => function ( $input ) use ( $riot_plugin_writes_allowed ) {
+				$pre = $riot_plugin_writes_allowed();
+				if ( is_wp_error( $pre ) ) return $pre;
+
+				$plugin_file = isset( $input['plugin'] ) ? (string) $input['plugin'] : '';
+				if ( '' === $plugin_file ) {
+					return riot_error( 'missing_plugin', 'plugin (the plugin file path) is required.', 'List installed plugins via riot/list-installed-plugins to find the file path.' );
+				}
+				if ( empty( $input['confirm'] ) ) {
+					return riot_error( 'confirm_required', 'confirm=true is required to delete a plugin.', 'This is a safety latch — re-run with confirm=true if you are sure.' );
+				}
+				if ( plugin_basename( __FILE__ ) === $plugin_file ) {
+					return riot_error(
+						'self_delete_prohibited',
+						'Deleting THIS plugin (' . $plugin_file . ') via MCP is not allowed.',
+						'It would terminate the MCP server while this request is still running. Use the WP admin Plugins screen → Delete for self-deletion.'
+					);
+				}
+
+				if ( ! function_exists( 'get_plugins' ) )       require_once ABSPATH . 'wp-admin/includes/plugin.php';
+				if ( ! function_exists( 'delete_plugins' ) )    require_once ABSPATH . 'wp-admin/includes/plugin.php';
+				if ( ! function_exists( 'request_filesystem_credentials' ) ) require_once ABSPATH . 'wp-admin/includes/file.php';
+
+				$plugins = get_plugins();
+				if ( ! isset( $plugins[ $plugin_file ] ) ) {
+					return riot_error( 'not_installed', 'No plugin matches "' . $plugin_file . '".', 'Confirm the file path with riot/list-installed-plugins.' );
+				}
+				$meta             = $plugins[ $plugin_file ];
+				$previous_version = isset( $meta['Version'] ) ? $meta['Version'] : null;
+				$name             = isset( $meta['Name'] ) ? $meta['Name'] : $plugin_file;
+
+				// Deactivate first if active. delete_plugins() does not do this
+				// itself; calling it on an active plugin can leave the site in
+				// a partial state.
+				$was_active = is_plugin_active( $plugin_file );
+				if ( $was_active ) {
+					deactivate_plugins( array( $plugin_file ), /* silent */ true );
+				}
+
+				$result = delete_plugins( array( $plugin_file ) );
+				if ( is_wp_error( $result ) ) return $result;
+				if ( false === $result ) {
+					// Re-activate if we deactivated but couldn't delete, to
+					// leave the site in the state we found it.
+					if ( $was_active ) {
+						activate_plugin( $plugin_file );
+					}
+					return riot_error(
+						'delete_failed',
+						'delete_plugins() returned false for ' . $plugin_file . '.',
+						'Common causes: filesystem permissions on wp-content/plugins, or the plugin\'s uninstall hook failed. Check the debug log via riot/read-debug-log.'
+					);
+				}
+
+				return array(
+					'deleted'          => true,
+					'plugin_file'      => $plugin_file,
+					'name'             => $name,
+					'previous_version' => $previous_version,
+					'was_active'       => $was_active,
+				);
+			},
+		) );
+
 		/* ------------------ v1.8 PHASE 2: SAFETY + COMPOSITE WORKFLOW ------------------ */
 
 		wp_register_ability( 'riot/snapshot-post', array(
 			'label'       => 'Snapshot post',
-			'description' => 'Capture a post + all (or selected) meta into a recoverable snapshot before a risky write. Returns snapshot_id usable with riot/restore-post-snapshot. Snapshots auto-prune after ttl_days (default 7, cap 90). Pair with riot/elementor-push (snapshot_before=true) for an inline snapshot+write flow.',
+			'description' => 'Capture a post + all (or selected) meta into a recoverable snapshot before a risky write. Returns snapshot_id usable with riot/restore-post-snapshot. Snapshots auto-prune after ttl_days (default 7, cap 90). Pair with riot/elementor-push (snapshot_before=true) for an inline snapshot+write flow. v1.9.12 §7: accepts either post_id or id.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
 				'type'     => 'object',
-				'required' => array( 'post_id' ),
 				'properties' => array(
-					'post_id'           => array( 'type' => 'integer' ),
+					'post_id'           => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
+					'id'                => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
 					'label'             => array( 'type' => 'string', 'description' => 'Human-readable note for later identification.' ),
 					'include_meta_keys' => array( 'type' => 'array', 'items' => array( 'type' => 'string' ), 'description' => 'Null/omit = all meta; array = restrict to these keys.' ),
 					'ttl_days'          => array( 'type' => 'integer', 'default' => 7, 'description' => 'Auto-prune horizon (cap 90).' ),
@@ -2156,8 +3230,10 @@ add_action(
 			'execute_callback' => function ( $input ) {
 				$idem = isset( $input['idempotency_key'] ) ? (string) $input['idempotency_key'] : '';
 				return riot_idem_wrap( $idem, function () use ( $input ) {
+					$post_id = riot_resolve_post_id( $input );
+					if ( $post_id <= 0 ) return riot_error( 'missing_post_id', 'post_id (or id) is required.', '' );
 					return riot_snapshot_capture(
-						(int) $input['post_id'],
+						$post_id,
 						isset( $input['label'] ) ? (string) $input['label'] : '',
 						isset( $input['include_meta_keys'] ) ? $input['include_meta_keys'] : null,
 						isset( $input['ttl_days'] ) ? (int) $input['ttl_days'] : 7
@@ -2213,8 +3289,30 @@ add_action(
 				foreach ( $meta as $k => $vals ) {
 					delete_post_meta( $post_id, $k );
 					foreach ( (array) $vals as $v ) {
-						if ( is_array( $v ) || is_object( $v ) ) {
-							update_post_meta( $post_id, $k, wp_slash( wp_json_encode( $v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE ) ) );
+						// v1.9.2 §1: _elementor_data is the ONE Elementor meta
+						// key stored as a JSON STRING in postmeta (matching the
+						// elementor-push and update-post-meta write convention).
+						// wp_slash compensates for WP's wp_unslash inside
+						// update_metadata() so Unicode escapes (<) and
+						// quote escapes survive the round-trip.
+						//
+						// Every other meta key — _elementor_page_settings,
+						// __elementor_forms_snapshot, _elementor_controls_usage,
+						// etc. — is stored as a PHP SERIALIZED ARRAY by
+						// WordPress. update_post_meta() handles maybe_serialize()
+						// internally; pass arrays through unchanged.
+						//
+						// Pre-1.9.2 this branch JSON-encoded ALL arrays/objects,
+						// which stored _elementor_page_settings as a literal JSON
+						// string. Elementor then threw TypeError: Cannot access
+						// offset of type string on string at
+						// settings/page/manager.php:255 — the symptom that
+						// motivated this patch.
+						if ( '_elementor_data' === $k ) {
+							if ( is_array( $v ) || is_object( $v ) ) {
+								$v = wp_json_encode( $v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
+							}
+							update_post_meta( $post_id, $k, wp_slash( (string) $v ) );
 						} else {
 							update_post_meta( $post_id, $k, $v );
 						}
@@ -2245,32 +3343,59 @@ add_action(
 
 		wp_register_ability( 'riot/validate-elementor-data', array(
 			'label'       => 'Validate Elementor data',
-			'description' => 'Pre-write linter for _elementor_data. Catches double-quoted HTML attributes, literal newlines in widget html, top-level containers missing zero padding or carrying flex settings, unknown widget types, and duplicate/missing element ids. Use before riot/elementor-push to avoid blank-page failures.',
+			'description' => 'Pre-write linter for _elementor_data. Catches double-quoted HTML attributes, literal newlines in widget html, top-level containers missing zero padding or carrying flex settings, unknown widget types, and duplicate/missing element ids. Pass data inline (decoded array or JSON string), or post_id to validate the page\'s currently-stored _elementor_data without round-tripping the full tree. Use before riot/elementor-push to avoid blank-page failures, or as a defensive check immediately after a write.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
-				'type'     => 'object',
-				'required' => array( 'data' ),
+				'type'       => 'object',
+				// v1.9.5 §5: neither field is strictly required at the schema
+				// level. execute_callback enforces "at least one of data /
+				// post_id supplied" so the wrapper doesn't pre-reject a valid
+				// post_id-only call as missing "data".
 				'properties' => array(
-					'data' => array( 'description' => 'Decoded array (preferred) or raw JSON string.' ),
+					'data'    => array( 'description' => 'Decoded array (preferred) or raw JSON string. Optional when post_id is provided.' ),
+					'post_id' => array( 'type' => 'integer', 'description' => 'v1.9.5 §5: validate the _elementor_data stored on this post. Cheaper than fetching the tree to your context first. data wins if both are passed.' ),
 				),
 			),
 			'output_schema' => array( 'type' => 'object' ),
 			'permission_callback' => $can_read,
 			'meta' => $mcp_public,
 			'execute_callback' => function ( $input ) {
-				return riot_validate_elementor_data( $input['data'] );
+				if ( array_key_exists( 'data', $input ) && null !== $input['data'] ) {
+					return riot_validate_elementor_data( $input['data'] );
+				}
+				$post_id = isset( $input['post_id'] ) ? (int) $input['post_id'] : 0;
+				if ( $post_id <= 0 ) {
+					return riot_error(
+						'missing_target',
+						'Provide data or post_id.',
+						'Pass data (array or JSON string) to validate an inline payload, or post_id to validate the post\'s stored _elementor_data.'
+					);
+				}
+				if ( ! get_post( $post_id ) ) {
+					return riot_error( 'not_found', 'Post not found.', 'Confirm post_id with riot/resolve-slug or riot/list-pages.' );
+				}
+				$stored = get_post_meta( $post_id, '_elementor_data', true );
+				if ( '' === $stored || null === $stored ) {
+					return riot_error(
+						'no_elementor_data',
+						'Post has no _elementor_data stored.',
+						'This page may not be built with Elementor, or _elementor_data was deleted. Check with riot/get-post-meta { post_id, meta_key: "_elementor_data" }.'
+					);
+				}
+				return riot_validate_elementor_data( $stored );
 			},
 		) );
 
 		wp_register_ability( 'riot/elementor-push', array(
 			'label'       => 'Push Elementor page (composite)',
-			'description' => 'Single-call composite that writes _elementor_data, clears the CSS cache, sets _elementor_edit_mode=builder, optionally validates first, optionally snapshots first, and reads back the stored tree with a new version_hash. Replaces the canonical 4-call write sequence with one round trip. Supports optimistic concurrency (expected_version) and idempotency (idempotency_key).',
+			'description' => 'Single-call composite that writes _elementor_data, clears the CSS cache, sets _elementor_edit_mode=builder, optionally validates first, optionally snapshots first, and reads back the stored tree with a new version_hash. Replaces the canonical 4-call write sequence with one round trip. Supports optimistic concurrency (expected_version) and idempotency (idempotency_key). v1.9.12 §7: accepts either post_id or id.',
 			'category'    => 'riot-data',
 			'input_schema' => array(
 				'type'     => 'object',
-				'required' => array( 'post_id', 'data' ),
+				'required' => array( 'data' ),
 				'properties' => array(
-					'post_id'           => array( 'type' => 'integer' ),
+					'post_id'           => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
+					'id'                => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
 					'data'              => array( 'description' => 'The _elementor_data tree. Pass a native array (preferred) or a JSON string with data_format=raw_json.' ),
 					'data_format'       => array( 'type' => 'string', 'description' => 'array (default) or raw_json.' ),
 					'ensure_edit_mode'  => array( 'type' => 'boolean', 'default' => true ),
@@ -2289,7 +3414,8 @@ add_action(
 			'execute_callback' => function ( $input ) {
 				$idem = isset( $input['idempotency_key'] ) ? (string) $input['idempotency_key'] : '';
 				return riot_idem_wrap( $idem, function () use ( $input ) {
-					$post_id = (int) $input['post_id'];
+					$post_id = riot_resolve_post_id( $input );
+					if ( $post_id <= 0 ) return riot_error( 'missing_post_id', 'post_id (or id) is required.', '' );
 					$post = get_post( $post_id );
 					if ( ! $post ) {
 						return riot_error( 'not_found', 'Post not found.', 'Confirm post_id with riot/resolve-slug.' );
@@ -2360,6 +3486,174 @@ add_action(
 					if ( $return_state ) {
 						$stored_raw = get_post_meta( $post_id, '_elementor_data', true );
 						$response['stored_data'] = is_string( $stored_raw ) ? json_decode( $stored_raw, true ) : $stored_raw;
+					}
+
+					return $response;
+				} );
+			},
+		) );
+
+		/* ------------------ v1.9.13 §8: ELEMENTOR INSERT WIDGET ------------------ */
+
+		// v1.9.13: structural insert into _elementor_data. The pre-v1.9.13
+		// workflow for "add a widget next to an existing one" was either
+		// (a) replace-in-page on an anchor string in the JSON (fragile, breaks
+		// if anyone edits the page in the Elementor UI) or (b) elementor-push
+		// the entire tree with the new widget spliced in (heavy, requires
+		// holding the whole tree in context). This ability finds the anchor
+		// by Elementor's own element id and splices the new widget in by
+		// position, then validates the resulting tree, then writes back.
+		wp_register_ability( 'riot/elementor-insert-widget', array(
+			'label'       => 'Insert widget into Elementor page',
+			'description' => 'Insert (or replace) a widget/container in an existing Elementor page by anchor element id. Five positions: before (sibling before anchor), after (sibling after anchor), prepend_to_children (first child of anchor container), append_to_children (last child of anchor container), replace (overwrite anchor entirely). Element ids are auto-generated for the inserted widget and any of its children that lack an id. The modified tree is validated via riot/validate-elementor-data before any write; validation failure aborts with the same payload structure. Returns the new widget id, the parent path, and the post\'s new version_hash.',
+			'category'    => 'riot-data',
+			'input_schema' => array(
+				'type'     => 'object',
+				'required' => array( 'anchor_id', 'position', 'widget' ),
+				'properties' => array(
+					'post_id'         => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside id (alias).' ),
+					'id'              => array( 'type' => 'integer', 'description' => 'Post identifier. Accepted alongside post_id (alias).' ),
+					'anchor_id'       => array( 'type' => 'string', 'description' => 'The Elementor element id (data-id attribute / "id" field in _elementor_data) to insert relative to. Find via riot/get-post-meta { meta_key: "_elementor_data" } and look for "id" keys, or via the rendered HTML\'s data-id attributes.' ),
+					'position'        => array( 'type' => 'string', 'description' => 'One of: before | after | prepend_to_children | append_to_children | replace. The two _to_children variants require the anchor to be a container (have an "elements" array).' ),
+					'widget'          => array( 'type' => 'object', 'description' => 'The element to insert. Must have elType (e.g. "widget", "container", "section", "column"). Widgets also need widgetType (e.g. "html", "heading"). Settings go under "settings". Children go under "elements". An id is auto-generated if absent; nested elements without ids are also filled in.' ),
+					'snapshot_before' => array( 'type' => 'boolean', 'default' => false, 'description' => 'When true, capture a snapshot before the write. Recommended for higher-risk inserts.' ),
+					'snapshot_label'  => array( 'type' => 'string', 'description' => 'Label for the snapshot when snapshot_before=true.' ),
+					'validate'        => array( 'type' => 'boolean', 'default' => true, 'description' => 'Run validate-elementor-data on the modified tree before writing. Strongly recommended.' ),
+					'expected_version'=> array( 'type' => 'string', 'description' => 'sha1 from a prior read. Rejected with version_conflict if stale.' ),
+					'idempotency_key' => array( 'type' => 'string', 'description' => 'Replay protection within 5 min.' ),
+					'return_state'    => array( 'type' => 'boolean', 'default' => false, 'description' => 'When true, include the full stored_data tree in the response. Off by default to keep responses small.' ),
+				),
+			),
+			'output_schema' => array( 'type' => 'object' ),
+			'permission_callback' => $can_write,
+			'meta' => $mcp_public,
+			'execute_callback' => function ( $input ) {
+				$idem = isset( $input['idempotency_key'] ) ? (string) $input['idempotency_key'] : '';
+				return riot_idem_wrap( $idem, function () use ( $input ) {
+					$post_id = riot_resolve_post_id( $input );
+					if ( $post_id <= 0 ) return riot_error( 'missing_post_id', 'post_id (or id) is required.', '' );
+					if ( ! get_post( $post_id ) ) return riot_error( 'not_found', 'Post not found.', 'Confirm post_id with riot/resolve-slug or riot/list-pages.' );
+
+					$anchor_id = isset( $input['anchor_id'] ) ? (string) $input['anchor_id'] : '';
+					$position  = isset( $input['position'] )  ? (string) $input['position']  : '';
+					$widget    = isset( $input['widget'] )    && is_array( $input['widget'] ) ? $input['widget'] : null;
+
+					if ( '' === $anchor_id ) return riot_error( 'missing_anchor', 'anchor_id is required.', '' );
+					if ( null === $widget )  return riot_error( 'missing_widget', 'widget must be an object describing the element to insert.', '' );
+
+					$valid_positions = array( 'before', 'after', 'prepend_to_children', 'append_to_children', 'replace' );
+					if ( ! in_array( $position, $valid_positions, true ) ) {
+						return riot_error( 'invalid_position', 'position must be one of: ' . implode( ', ', $valid_positions ) . '.', '' );
+					}
+
+					$meta_keys_for_hash = array( '_elementor_data', '_elementor_css', '_elementor_edit_mode' );
+					$ver_check = riot_expected_version_check( $post_id, isset( $input['expected_version'] ) ? $input['expected_version'] : null, $meta_keys_for_hash );
+					if ( is_wp_error( $ver_check ) ) return $ver_check;
+
+					$raw = get_post_meta( $post_id, '_elementor_data', true );
+					if ( ! is_string( $raw ) || '' === $raw ) {
+						return riot_error( 'no_elementor_data', 'Post has no _elementor_data stored.', 'Build the initial tree via riot/elementor-push first.' );
+					}
+					$tree = json_decode( $raw, true );
+					if ( ! is_array( $tree ) ) {
+						return riot_error( 'corrupt_elementor_data', 'Stored _elementor_data is not valid JSON.', 'Run riot/validate-elementor-data { post_id } for details. Restore from snapshot if needed.', array( 'json_error' => json_last_error_msg() ) );
+					}
+
+					// Auto-generate ids on the new widget subtree where missing.
+					$widget = riot_ensure_element_ids( $widget );
+					$new_id = isset( $widget['id'] ) ? (string) $widget['id'] : '';
+
+					// Locate the anchor in the tree. Returns a path of array indices
+					// from root down to the anchor's position, or null if not found.
+					$path = riot_find_element_path( $tree, $anchor_id );
+					if ( null === $path ) {
+						return riot_error( 'anchor_not_found', 'No element with id "' . $anchor_id . '" exists in this page\'s _elementor_data.', 'Inspect the tree via riot/get-post-meta { post_id, meta_key: "_elementor_data" } and pick an existing id, or check the rendered HTML\'s data-id attributes.' );
+					}
+
+					// Walk the path to get a reference to the anchor's containing array
+					// and the anchor element itself.
+					$parent_ref  = &$tree;
+					$anchor_idx  = $path[ count( $path ) - 1 ];
+					for ( $i = 0; $i < count( $path ) - 1; $i++ ) {
+						$step = $path[ $i ];
+						$parent_ref = &$parent_ref[ $step ];
+						if ( isset( $parent_ref['elements'] ) && is_array( $parent_ref['elements'] ) ) {
+							$parent_ref = &$parent_ref['elements'];
+						}
+					}
+
+					// Apply the insert/replace by position.
+					switch ( $position ) {
+						case 'before':
+							array_splice( $parent_ref, $anchor_idx, 0, array( $widget ) );
+							break;
+						case 'after':
+							array_splice( $parent_ref, $anchor_idx + 1, 0, array( $widget ) );
+							break;
+						case 'replace':
+							$parent_ref[ $anchor_idx ] = $widget;
+							break;
+						case 'prepend_to_children':
+							if ( ! isset( $parent_ref[ $anchor_idx ]['elements'] ) || ! is_array( $parent_ref[ $anchor_idx ]['elements'] ) ) {
+								$parent_ref[ $anchor_idx ]['elements'] = array();
+							}
+							array_unshift( $parent_ref[ $anchor_idx ]['elements'], $widget );
+							break;
+						case 'append_to_children':
+							if ( ! isset( $parent_ref[ $anchor_idx ]['elements'] ) || ! is_array( $parent_ref[ $anchor_idx ]['elements'] ) ) {
+								$parent_ref[ $anchor_idx ]['elements'] = array();
+							}
+							$parent_ref[ $anchor_idx ]['elements'][] = $widget;
+							break;
+					}
+					unset( $parent_ref );
+
+					// Validate before writing (default on).
+					$validate   = ! array_key_exists( 'validate', $input ) || ! empty( $input['validate'] );
+					$validation = array( 'ok' => true, 'errors' => array(), 'warnings' => array(), 'stats' => array() );
+					if ( $validate ) {
+						$validation = riot_validate_elementor_data( $tree );
+						if ( empty( $validation['ok'] ) ) {
+							return riot_error(
+								'validation_failed',
+								'Inserting the widget would break the Elementor data tree. The page was not modified.',
+								'See validation.errors. Adjust the widget and retry, or pass validate=false to override (not recommended).',
+								array( 'validation' => $validation )
+							);
+						}
+					}
+
+					// Optional snapshot first.
+					$snapshot_id = null;
+					if ( ! empty( $input['snapshot_before'] ) ) {
+						$snap = riot_snapshot_capture( $post_id, isset( $input['snapshot_label'] ) ? (string) $input['snapshot_label'] : 'pre-insert-widget' );
+						if ( is_wp_error( $snap ) ) return $snap;
+						$snapshot_id = $snap['snapshot_id'];
+					}
+
+					$encoded = wp_json_encode( $tree, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE );
+					if ( ! is_string( $encoded ) ) {
+						return riot_error( 'encode_failed', 'Could not JSON-encode the modified Elementor tree.', '', array( 'json_error' => json_last_error_msg() ) );
+					}
+					update_post_meta( $post_id, '_elementor_data', wp_slash( $encoded ) );
+					update_post_meta( $post_id, '_elementor_edit_mode', 'builder' );
+					riot_clear_elementor_for_post( $post_id );
+
+					$response = array(
+						'executed'             => true,
+						'post_id'              => $post_id,
+						'inserted_id'          => $new_id,
+						'anchor_id'            => $anchor_id,
+						'position'             => $position,
+						'depth'                => count( $path ),
+						'snapshot_id'          => $snapshot_id,
+						'validation'           => $validation,
+						'version_hash'         => riot_version_hash_post( $post_id, $meta_keys_for_hash ),
+						'elementor_version_hash'=> riot_elementor_version_hash( $post_id ),
+					);
+
+					if ( ! empty( $input['return_state'] ) ) {
+						$response['stored_data'] = $tree;
 					}
 
 					return $response;

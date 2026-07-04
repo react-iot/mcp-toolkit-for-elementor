@@ -4,7 +4,7 @@ This file is loaded automatically by Claude Code (and other Claude-based tools) 
 
 ## What this plugin is
 
-`mcp-toolkit-for-elementor.php` is a single-file WordPress plugin that registers 31 abilities under the `riot/` namespace via the WordPress Abilities API. An MCP server wrapper (e.g. `WordPress/mcp-adapter`) exposes those abilities as MCP tools to clients like Claude Desktop, Cursor, and Claude Code.
+`mcp-toolkit-for-elementor.php` is a single-file WordPress plugin that registers 38 abilities under the `riot/` namespace via the WordPress Abilities API. An MCP server wrapper (e.g. `WordPress/mcp-adapter`) exposes those abilities as MCP tools to clients like Claude Desktop, Cursor, and Claude Code.
 
 The plugin is structured into seven logical groups:
 1. **Read abilities**: `site-info`, `list-pages`, `get-page`, `list-posts`, `get-menu`, `list-media`, `list-posts-by-type`, `search-all-posts`, `resolve-slug`.
@@ -55,7 +55,7 @@ The `riot/validate-elementor-data` ability enforces rules 1–4. The `riot/eleme
 
 **The Elementor v3 → v4 transition.** Container syntax differs significantly between Elementor 3.x (section/column hierarchy) and 4.x (flexbox containers). The validator's outer-container rules assume v4 containers. Generated widget JSON from v4-targeted code may not work on v3 installations.
 
-**Always-deactivate-the-old-version when renaming.** v1.9 changed the slug from `blynd-content-abilities` to `mcp-toolkit-for-elementor`. They install as separate plugins. If both are active, you get 62 abilities (31 `blynd/*` + 31 `riot/*`) which works but is confusing. The v1.9 activation hook only clears the old cron schedule; it can't deactivate the old plugin.
+**Always-deactivate-the-old-version when renaming.** v1.9 changed the slug from `blynd-content-abilities` to `mcp-toolkit-for-elementor`. They install as separate plugins. If both are active, you get both ability sets side by side (31 `blynd/*` + 38 `riot/*`) which works but is confusing. The v1.9 activation hook only clears the old cron schedule; it can't deactivate the old plugin.
 
 ## Project structure
 
@@ -71,7 +71,7 @@ The `riot/validate-elementor-data` ability enforces rules 1–4. The `riot/eleme
 ├── CLAUDE.md                        # ← this file
 ├── docs/
 │   ├── quickstart.md                # Connect-Claude-in-5-minutes walkthrough
-│   ├── abilities.md                 # All 31 abilities documented
+│   ├── abilities.md                 # All 38 abilities documented
 │   ├── architecture.md              # How everything fits together
 │   ├── security.md                  # Threat model + hardening
 │   └── examples/                    # Real workflow recipes

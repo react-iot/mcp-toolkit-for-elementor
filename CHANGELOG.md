@@ -4,6 +4,70 @@ All notable changes to **MCP Toolkit for Elementor** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and
 this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.9.13] — 2026-05-28
+
+### Added
+- `riot/elementor-insert-widget`: structural insert (or replace) of a widget/container into an existing Elementor page by anchor element id. Five positions — `before`, `after`, `prepend_to_children`, `append_to_children`, `replace`. Auto-generates element ids for the inserted subtree, validates the modified tree via `riot/validate-elementor-data` before writing, and returns the new widget id, parent path, and updated `version_hash`. Replaces the pre-1.9.13 pattern of fetching, hand-editing, and pushing the whole tree.
+
+## [1.9.12] — 2026-05-28
+
+### Changed
+- All post-targeting abilities now accept either `post_id` or `id` interchangeably, so agents no longer fail on the wrong key name.
+
+### Fixed
+- `riot/read-debug-log` now surfaces a `log_diagnostic` (PHP `error_log` path and any alternative logs) when the WP debug log is missing or empty, instead of returning nothing.
+
+## [1.9.11] — 2026-05-28
+
+### Added
+- `allow_self_update` opt-in flag on `riot/install-plugin` and `riot/update-plugin`. Installing or updating this plugin over itself is refused by default; pass the flag to opt in (same mechanic as WP admin Plugins → Update Now on the active plugin).
+
+## [1.9.10] — 2026-05-28
+
+### Added
+- `riot/delete-plugin`: uninstalls an installed plugin. Auto-deactivates first if active, requires `confirm=true` as a safety latch, and refuses to delete this plugin.
+
+## [1.9.9] — 2026-05-28
+
+### Changed
+- Plugin install/unpack now tries the PHP `ZipArchive` extension first and falls back to the WP filesystem unzip, improving reliability on hosts with restricted filesystem methods.
+
+## [1.9.8] — 2026-05-28
+
+### Added
+- `source="base64"` + `data=<base64-zip>` support on `riot/install-plugin` and `riot/update-plugin`, so a local plugin build can be deployed without hosting the zip at an external URL. Neither `url` nor `data` is required at the schema level; the source is resolved at runtime.
+
+## [1.9.7] — 2026-05-28
+
+### Added
+- `riot/upload-media`: uploads an image (or other allowed media) into the media library from a URL or base64 blob. Optionally sets alt text, caption, title, description, attaches to a post, and/or sets it as the featured image. Returns the attachment id, public URL, mime, filesize, and generated thumbnail sizes.
+
+## [1.9.6] — 2026-05-28 — Plugin management
+
+### Added
+- `riot/list-installed-plugins`: every installed (non-MU) plugin with file, name, version, active state, and update-available flag.
+- `riot/install-plugin`: installs a plugin from a zip URL. Returns the resulting plugin file path; `overwrite=true` re-installs over an existing plugin.
+- `riot/update-plugin`: updates an installed plugin from wp.org or a provided zip URL.
+
+## [1.9.5] — 2026-05-28
+
+### Added
+- `raw` bytes-exact escape hatch on `riot/update-post-meta` — writes `meta_value` directly to `wp_postmeta` with no `wp_slash`, for cases where slashing would corrupt the payload.
+- `riot/validate-elementor-data` can now validate the `_elementor_data` already stored on a post (pass `post_id`), avoiding a round-trip to fetch the tree first. Neither `data` nor `post_id` is strictly required; `data` wins if both are given.
+
+## [1.9.4] — 2026-05-28
+
+### Added
+- `riot/render-probe`: fetches a page over HTTP loopback and reports `http_status`, `elementor_rendered`, `critical_error_detected`, `title`, `first_h1`, a `fatal_excerpt` when `WP_DEBUG_DISPLAY` is on, and `duration_ms`. Use after any Elementor write to close the loop in one call instead of switching to a browser tool.
+
+### Changed
+- Cache clearing routed through a shared helper covering the per-post HTML element cache, the per-post CSS file, and the global element-cache buster option.
+
+## [1.9.2] — 2026-05-25
+
+### Changed
+- Hardened write path: `_elementor_data` JSON is validated before any write, reinforcing `_elementor_data` as the single source of truth for Elementor content.
+
 ## [1.9.1] — 2026-05-25
 
 ### Changed

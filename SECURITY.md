@@ -27,7 +27,7 @@ We aim to acknowledge reports within 72 hours and ship a fix within 14 days of c
 
 ## Scope and threat model
 
-The plugin exposes 31 abilities that AI agents can invoke against your WordPress site. Each ability is gated by a WordPress capability check (`current_user_can(...)`). The agent inherits the permissions of the WordPress user whose Application Password it authenticated with. So:
+The plugin exposes 38 abilities that AI agents can invoke against your WordPress site. Each ability is gated by a WordPress capability check (`current_user_can(...)`). The agent inherits the permissions of the WordPress user whose Application Password it authenticated with. So:
 
 - An **Administrator** account can drive the entire surface (read, write, snapshot, restore, file-read, debug-log, etc.).
 - An **Editor** account can use reads and most writes that touch posts they own, but cannot touch `update-option`, `file-read`, or other `manage_options`-gated abilities.

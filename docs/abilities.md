@@ -1,6 +1,6 @@
 # Ability Reference — MCP Toolkit for Elementor
 
-All 31 abilities exposed by MCP Toolkit for Elementor v1.9.1, grouped by category.
+All 38 abilities exposed by MCP Toolkit for Elementor v1.9.13, grouped by category.
 
 **How to read this reference:**
 - **Input** tables list every accepted parameter. `*` marks required fields.
@@ -516,6 +516,23 @@ List must-use plugins and active drop-ins (`object-cache.php`, `advanced-cache.p
 
 ---
 
+### riot/render-probe
+
+Fetch a page over HTTP loopback and report whether it renders correctly. Use after any Elementor write to close the loop in one call instead of switching to a browser tool. Requires `edit_posts`.
+
+**Input:**
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| post_id | integer | — | Preferred — resolves the permalink automatically |
+| url | string | — | Any URL on this site (alternative to `post_id`) |
+
+**Output:** `http_status`, `body_length`, `elementor_rendered` (was an `.elementor` container present?), `critical_error_detected` (was the WP "There has been a critical error" template served?), `title`, `first_h1`, `fatal_excerpt` (first 300 chars of a visible fatal trace when `WP_DEBUG_DISPLAY` is on), `duration_ms`.
+
+**Common pitfalls:** Pass either `post_id` or `url`. `fatal_excerpt` is only populated when `WP_DEBUG_DISPLAY` is enabled.
+
+---
+
 ## Safety + Composite
 
 ### riot/snapshot-post
@@ -622,6 +639,98 @@ riot/elementor-push    →  write, clear cache, verify round-trip in one call
 
 ---
 
+### riot/elementor-insert-widget
+
+Insert (or replace) a widget/container into an existing Elementor page by anchor element id — a surgical alternative to fetching, editing, and pushing the whole tree. The modified tree is validated via `riot/validate-elementor-data` before any write; validation failure aborts. Requires `edit_pages` + `edit_others_pages`.
+
+**Input:**
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| post_id * (or id) | integer | — | Target Elementor page |
+| anchor_id * | string | — | Element id to position relative to |
+| position * | string | — | `before`, `after`, `prepend_to_children`, `append_to_children`, `replace` |
+| widget * | array | — | The widget/container node to insert |
+| expected_version | string | — | Optimistic concurrency (`elementor_version_hash`) |
+| idempotency_key | string | — | Replay protection within 5 min |
+
+**Positions:** `before` (sibling before anchor), `after` (sibling after anchor), `prepend_to_children` (first child of anchor container), `append_to_children` (last child of anchor container), `replace` (overwrite anchor entirely).
+
+**Output:** `new_widget_id`, `parent_path`, `version_hash`. Element ids are auto-generated for the inserted widget and any children that lack one.
+
+**Common pitfalls:** `prepend_to_children` / `append_to_children` require the anchor to be a container. Validation runs before the write, so a malformed widget aborts with the standard validation payload.
+
+---
+
+## Plugin Management
+
+### riot/list-installed-plugins
+
+Returns every installed (non-MU) plugin with `file`, `name`, `version`, active state, and whether an update is available. Use `riot/list-mu-plugins` for must-use plugins and drop-ins. Requires `install_plugins`.
+
+**Input:** none
+
+**Output:** `plugins` (array of `{ file, name, version, active, update_available }`).
+
+---
+
+### riot/install-plugin
+
+Install a plugin from a zip URL (`source="url"`) or a base64-encoded zip blob (`source="base64"`). WP unpacks into `wp-content/plugins` and returns the resulting plugin file path (the identifier used by `update-plugin`). Requires `install_plugins`.
+
+**Input:**
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| source | string | — | `url` or `base64`; resolved at runtime |
+| url | string | — | Zip URL when `source="url"` |
+| data | string | — | Base64-encoded zip when `source="base64"` (v1.9.8) |
+| overwrite | boolean | false | Re-install over an existing plugin (e.g. deploy a new CI build) |
+| allow_self_update | boolean | false | Opt in to overwrite this plugin over itself (v1.9.11) |
+
+**Output:** `plugin` (resulting file path), `installed`, `overwritten`.
+
+**Common pitfalls:** Installing over this plugin (`mcp-toolkit-for-elementor`) is refused unless `allow_self_update=true`. On restricted hosts the unpack tries `ZipArchive` first, then the WP filesystem unzip (v1.9.9).
+
+---
+
+### riot/update-plugin
+
+Update an installed plugin. Three modes: (1) wp.org — pass `plugin` only; (2) zip URL — pass `plugin` + `url`; (3) base64 — pass `plugin` + `source="base64"` + `data` (v1.9.8) to deploy a local build without external hosting. Requires `update_plugins`.
+
+**Input:**
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| plugin * | string | — | Plugin file path, e.g. `elementor/elementor.php` |
+| url | string | — | Zip URL (overwrite-install mode) |
+| source | string | — | `url` or `base64` |
+| data | string | — | Base64-encoded zip when `source="base64"` |
+| allow_self_update | boolean | false | Opt in to update this plugin in place (v1.9.11) |
+
+**Output:** `plugin`, `updated`, `from_version`, `to_version`.
+
+**Common pitfalls:** Self-update of this plugin is refused unless `allow_self_update=true` (same mechanic as WP admin Plugins → Update Now on the active plugin).
+
+---
+
+### riot/delete-plugin
+
+Uninstall an installed plugin. Auto-deactivates first if active. Requires `confirm=true` as a safety latch. Requires `delete_plugins`.
+
+**Input:**
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| plugin * | string | — | Plugin file path |
+| confirm * | boolean | — | Must be `true` to fire |
+
+**Output:** `plugin`, `deactivated`, `deleted`.
+
+**Common pitfalls:** Refuses to delete this plugin — use the WP admin Plugins screen for that. Plugins that register an uninstall hook will run it; their data may or may not be removed depending on the plugin's implementation.
+
+---
+
 ## Discovery + Creation
 
 ### riot/elementor-widget-catalog
@@ -699,3 +808,27 @@ Create a new WordPress page. Bypasses kses filtering so `<style>` blocks and cus
 **Output:** `id`, `title`, `slug`, `link`, `status`, `template`, `edit_link`, `version_hash`.
 
 **Common pitfalls:** This creates a standard WordPress page (`post_content`-based). To create an Elementor-powered page, follow with `riot/elementor-push` using the returned `id`. Always pass `idempotency_key` — retries without it create duplicate pages.
+
+---
+
+### riot/upload-media
+
+Upload an image (or other allowed media file) into the WP media library from a URL or a base64-encoded blob. Optionally sets alt text, caption, title, description, attaches the attachment to a post, and/or sets it as the post's featured image. Requires `upload_files`.
+
+**Input:**
+
+| Parameter | Type | Default | Notes |
+|---|---|---|---|
+| source * | string | — | A URL (fetched via `download_url`) or a base64-encoded blob |
+| filename | string | — | Target filename; derived when omitted |
+| alt_text | string | — | Image alt text |
+| caption | string | — | Media caption |
+| title | string | — | Media title |
+| description | string | — | Media description |
+| attach_to_post | integer | — | Attach the resulting attachment to this post |
+| set_featured | boolean | false | Set as `attach_to_post`'s featured image |
+| allow_non_image | boolean | false | Accept non-image upload types (PDF, video, etc.) |
+
+**Output:** `id`, `url`, `mime`, `filesize`, and the standard thumbnail `sizes` WP generated.
+
+**Common pitfalls:** Image MIME types are allowed by default; pass `allow_non_image=true` for other registered types. `set_featured` requires `attach_to_post`.
